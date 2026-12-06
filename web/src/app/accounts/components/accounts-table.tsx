@@ -223,6 +223,11 @@ export function AccountsTable({ rows, selected, busy, actions, onToggle, onToggl
                       <KeyRound className="size-3.5" />
                     </span>
                   ) : null}
+                  {account.has_pro_lite_promo ? (
+                    <span title={`Pro 100：${account.pro_lite_promo_title || "有 Pro 100 优惠资格"}`} className="shrink-0 text-violet-600 dark:text-violet-400">
+                      <Gift className="size-3.5" />
+                    </span>
+                  ) : null}
                   {account.has_plus_promo ? (
                     <span title={`Plus：${account.promo_title || "有 Plus 试用资格"}`} className="shrink-0 text-amber-600 dark:text-amber-400">
                       <Gift className="size-3.5" />
@@ -233,6 +238,20 @@ export function AccountsTable({ rows, selected, busy, actions, onToggle, onToggl
                       <Gift className="size-3.5" />
                     </span>
                   ) : null}
+                  {(() => {
+                    const extraPromos = (account.promo_campaigns ?? []).filter(
+                      (c) => c.category !== "plus" && c.category !== "team" && c.category !== "pro_lite",
+                    );
+                    if (extraPromos.length === 0) return null;
+                    const tip = extraPromos
+                      .map((c) => `${(c.category || c.key || "活动").toUpperCase()}：${c.title || c.id}`)
+                      .join(" / ");
+                    return (
+                      <span title={tip} className="shrink-0 text-emerald-600 dark:text-emerald-400">
+                        <Gift className="size-3.5" />
+                      </span>
+                    );
+                  })()}
                 </div>
                 <div className="mt-px flex items-center gap-1.5 text-xs text-stone-400">
                   <span className="font-mono">{shortToken(token)}</span>

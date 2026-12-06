@@ -326,6 +326,19 @@ class AccountService:
             normalized["team_promo_title"] = str(item.get("team_promo_title") or "")
         if "team_promo_campaign_id" in item:
             normalized["team_promo_campaign_id"] = str(item.get("team_promo_campaign_id") or "")
+        if "has_pro_lite_promo" in item:
+            normalized["has_pro_lite_promo"] = bool(item.get("has_pro_lite_promo"))
+        if "pro_lite_promo_title" in item:
+            normalized["pro_lite_promo_title"] = str(item.get("pro_lite_promo_title") or "")
+        if "pro_lite_promo_campaign_id" in item:
+            normalized["pro_lite_promo_campaign_id"] = str(item.get("pro_lite_promo_campaign_id") or "")
+        if "promo_campaigns" in item:
+            raw_campaigns = item.get("promo_campaigns")
+            normalized["promo_campaigns"] = (
+                [dict(c) for c in raw_campaigns if isinstance(c, dict)]
+                if isinstance(raw_campaigns, list)
+                else []
+            )
         if "promo_checked_at" in item:
             normalized["promo_checked_at"] = item.get("promo_checked_at") or None
         chat_test_status = str(normalized.get("chat_test_status") or "未测试").strip()
@@ -2046,6 +2059,12 @@ class AccountService:
         team_eligible = bool(result.get("team_eligible"))
         team_title = str(result.get("team_title") or "") if team_eligible else ""
         team_campaign_id = str(result.get("team_campaign_id") or "") if team_eligible else ""
+        pro_lite_eligible = bool(result.get("pro_lite_eligible"))
+        pro_lite_title = str(result.get("pro_lite_title") or "") if pro_lite_eligible else ""
+        pro_lite_campaign_id = str(result.get("pro_lite_campaign_id") or "") if pro_lite_eligible else ""
+        raw_campaigns = result.get("promo_campaigns")
+        promo_campaigns = [dict(c) for c in raw_campaigns if isinstance(c, dict)] if isinstance(raw_campaigns, list) else []
+        any_eligible = plus_eligible or team_eligible or pro_lite_eligible or bool(promo_campaigns)
         checked_at = self._now()
         account = self.update_account(
             active_token,
@@ -2055,6 +2074,10 @@ class AccountService:
                 "has_team_promo": team_eligible,
                 "team_promo_title": team_title,
                 "team_promo_campaign_id": team_campaign_id,
+                "has_pro_lite_promo": pro_lite_eligible,
+                "pro_lite_promo_title": pro_lite_title,
+                "pro_lite_promo_campaign_id": pro_lite_campaign_id,
+                "promo_campaigns": promo_campaigns,
                 "promo_checked_at": checked_at,
             },
             quiet=True,
@@ -2069,16 +2092,22 @@ class AccountService:
                 "token": anonymize_token(active_token),
                 "plus_eligible": plus_eligible,
                 "team_eligible": team_eligible,
+                "pro_lite_eligible": pro_lite_eligible,
+                "promo_keys": [str(c.get("key") or "") for c in promo_campaigns],
             },
         )
         return {
             "access_token": active_token,
-            "eligible": plus_eligible or team_eligible,
+            "eligible": any_eligible,
             "plus_eligible": plus_eligible,
             "promo_title": plus_title,
             "team_eligible": team_eligible,
             "team_promo_title": team_title,
             "team_promo_campaign_id": team_campaign_id,
+            "pro_lite_eligible": pro_lite_eligible,
+            "pro_lite_promo_title": pro_lite_title,
+            "pro_lite_promo_campaign_id": pro_lite_campaign_id,
+            "promo_campaigns": promo_campaigns,
             "checked_at": checked_at,
         }
 

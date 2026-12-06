@@ -412,6 +412,10 @@ def create_router() -> APIRouter:
                             "team_eligible": item["team_eligible"],
                             "team_promo_title": item["team_promo_title"],
                             "team_promo_campaign_id": item["team_promo_campaign_id"],
+                            "pro_lite_eligible": item["pro_lite_eligible"],
+                            "pro_lite_promo_title": item["pro_lite_promo_title"],
+                            "pro_lite_promo_campaign_id": item["pro_lite_promo_campaign_id"],
+                            "promo_campaigns": item["promo_campaigns"],
                             "checked_at": item["checked_at"],
                             "error": None,
                         }
@@ -424,6 +428,10 @@ def create_router() -> APIRouter:
                             "team_eligible": None,
                             "team_promo_title": "",
                             "team_promo_campaign_id": "",
+                            "pro_lite_eligible": None,
+                            "pro_lite_promo_title": "",
+                            "pro_lite_promo_campaign_id": "",
+                            "promo_campaigns": [],
                             "checked_at": None,
                             "error": str(exc)[:200],
                         }

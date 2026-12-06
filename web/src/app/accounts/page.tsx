@@ -311,11 +311,22 @@ function AccountsPageContent() {
       const data = await checkPlusTrialEligibility(tokens);
       applyItems(data.items);
       const eligible = data.results.filter((item) => item.eligible === true).length;
+      const proLiteCount = data.results.filter((item) => item.pro_lite_eligible === true).length;
       const plusCount = data.results.filter((item) => item.plus_eligible === true).length;
       const teamCount = data.results.filter((item) => item.team_eligible === true).length;
+      const otherCount = data.results.filter((item) =>
+        (item.promo_campaigns ?? []).some(
+          (c) => c.category !== "plus" && c.category !== "team" && c.category !== "pro_lite",
+        ),
+      ).length;
       const ineligible = data.results.filter((item) => item.eligible === false).length;
       const failed = data.results.filter((item) => item.eligible === null).length;
-      const detail = eligible > 0 ? `（Plus ${plusCount}，Team ${teamCount}）` : "";
+      const parts: string[] = [];
+      if (proLiteCount > 0) parts.push(`Pro 100 ${proLiteCount}`);
+      if (plusCount > 0) parts.push(`Plus ${plusCount}`);
+      if (teamCount > 0) parts.push(`Team ${teamCount}`);
+      if (otherCount > 0) parts.push(`其他 ${otherCount}`);
+      const detail = parts.length > 0 ? `（${parts.join("，")}）` : "";
       toast[failed ? "warning" : "success"](
         `试用资格检测完成：有资格 ${eligible}${detail}，无资格 ${ineligible}${failed ? `，检测失败 ${failed}（保留原标识）` : ""}`,
       );

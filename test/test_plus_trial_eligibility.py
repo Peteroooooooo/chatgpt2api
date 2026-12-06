@@ -120,16 +120,113 @@ class PlusTrialEligibilityParsingTests(unittest.TestCase):
 
         result = backend.get_trial_eligibilities()
 
-        self.assertEqual(
-            result,
+        self.assertTrue(result["eligible"])
+        self.assertEqual(result["title"], "Try Plus free for 1 month")
+        self.assertTrue(result["team_eligible"])
+        self.assertEqual(result["team_title"], "Try Business free for 1 month")
+        self.assertEqual(result["team_campaign_id"], "team-1-month-free")
+        self.assertFalse(result["pro_lite_eligible"])
+        self.assertEqual(result["pro_lite_title"], "")
+        self.assertEqual(result["pro_lite_campaign_id"], "")
+        self.assertEqual([c["category"] for c in result["promo_campaigns"]], ["plus", "team"])
+
+    def test_parses_pro_lite_go_and_unknown_campaigns(self) -> None:
+        backend = make_backend(
             {
-                "eligible": True,
-                "title": "Try Plus free for 1 month",
-                "team_eligible": True,
-                "team_title": "Try Business free for 1 month",
-                "team_campaign_id": "team-1-month-free",
-            },
+                "accounts": {
+                    "default": {
+                        "eligible_promo_campaigns": {
+                            "pro_lite": {
+                                "id": "pro-lite-1-month-80-pct-off",
+                                "metadata": {
+                                    "plan_name": "chatgptprolite",
+                                    "title": "Get Pro 100 for $20",
+                                    "summary": "80% off Pro 100 for 1 month",
+                                    "discount": {"percentage": 80},
+                                    "duration": {"num_periods": 1, "period": "month"},
+                                    "promo_campaign_id": "pro-lite-1-month-80-pct-off",
+                                },
+                                "offer_eligibility_expires_at": "2026-12-31T00:00:00Z",
+                            },
+                            "go": {
+                                "id": "go-2-months-50-pct-off",
+                                "metadata": {
+                                    "plan_name": "chatgptgoplan",
+                                    "title": "Get a 50% discount on Go for 2 months",
+                                    "discount": {"percentage": 50},
+                                    "duration": {"num_periods": 2, "period": "month"},
+                                },
+                            },
+                            "future_bundle": {
+                                "id": "future-promo-1",
+                                "metadata": {"promotion_type_label": "Future Special"},
+                            },
+                            "empty_slot": {},
+                            "null_slot": None,
+                        }
+                    }
+                }
+            }
         )
+
+        result = backend.get_trial_eligibilities()
+
+        self.assertFalse(result["eligible"])
+        self.assertFalse(result["team_eligible"])
+        self.assertTrue(result["pro_lite_eligible"])
+        self.assertEqual(result["pro_lite_title"], "Get Pro 100 for $20")
+        self.assertEqual(result["pro_lite_campaign_id"], "pro-lite-1-month-80-pct-off")
+        self.assertEqual(len(result["promo_campaigns"]), 3)
+        by_key = {c["key"]: c for c in result["promo_campaigns"]}
+        self.assertEqual(by_key["pro_lite"]["category"], "pro_lite")
+        self.assertEqual(by_key["pro_lite"]["discount_percentage"], 80)
+        self.assertEqual(by_key["pro_lite"]["duration_num_periods"], 1)
+        self.assertEqual(by_key["pro_lite"]["expires_at"], "2026-12-31T00:00:00Z")
+        self.assertEqual(by_key["go"]["category"], "go")
+        self.assertEqual(by_key["future_bundle"]["category"], "other")
+        self.assertEqual(by_key["future_bundle"]["title"], "Future Special")
+
+    def test_parses_pro_lite_when_keyed_under_pro_with_chatgptprolite_plan(self) -> None:
+        backend = make_backend(
+            {
+                "accounts": {
+                    "default": {
+                        "eligible_promo_campaigns": {
+                            "pro": {
+                                "id": "pro100-20-usd",
+                                "metadata": {
+                                    "plan_name": "chatgptprolite",
+                                    "title": "Try Pro 100 for $20",
+                                    "discount": {"percentage": "not-a-number"},
+                                    "duration": {"num_periods": "bad", "period": "month"},
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+        result = backend.get_trial_eligibilities()
+
+        self.assertTrue(result["pro_lite_eligible"])
+        self.assertEqual(result["pro_lite_campaign_id"], "pro100-20-usd")
+        self.assertIsNone(result["promo_campaigns"][0]["discount_percentage"])
+        self.assertIsNone(result["promo_campaigns"][0]["duration_num_periods"])
+
+    def test_malformed_campaign_entry_raises_runtime_error(self) -> None:
+        backend = make_backend(
+            {
+                "accounts": {
+                    "default": {
+                        "eligible_promo_campaigns": {"pro_lite": "unexpected-string"}
+                    }
+                }
+            }
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "eligible_promo_campaigns.pro_lite is not an object"):
+            backend.get_trial_eligibilities()
 
     def test_parses_team_only_campaign(self) -> None:
         backend = make_backend(
@@ -295,6 +392,49 @@ class PlusTrialEligibilityPersistenceTests(unittest.TestCase):
         self.assertTrue(account["has_team_promo"])
         self.assertEqual(account["team_promo_title"], "Confirmed team title")
         backend_class.return_value.close.assert_called_once()
+
+    def test_successful_check_persists_pro_lite_and_generic_campaigns(self) -> None:
+        storage = MemoryStorage([{"access_token": "test-token"}])
+        service = AccountService(storage)
+
+        with patch("services.openai_backend_api.OpenAIBackendAPI") as backend_class:
+            backend_class.return_value.get_trial_eligibilities.return_value = {
+                "eligible": False,
+                "title": "",
+                "team_eligible": False,
+                "team_title": "",
+                "team_campaign_id": "",
+                "pro_lite_eligible": True,
+                "pro_lite_title": "Get Pro 100 for $20",
+                "pro_lite_campaign_id": "pro-lite-20",
+                "promo_campaigns": [
+                    {
+                        "key": "pro_lite",
+                        "category": "pro_lite",
+                        "id": "pro-lite-20",
+                        "plan_name": "chatgptprolite",
+                        "title": "Get Pro 100 for $20",
+                    },
+                    {
+                        "key": "go",
+                        "category": "go",
+                        "id": "go-1-month-50-pct-off",
+                        "plan_name": "chatgptgoplan",
+                        "title": "Get a 50% discount on Go for 1 month",
+                    },
+                ],
+            }
+            result = service.check_plus_trial_eligibility("test-token")
+
+        account = service.get_account("test-token")
+        self.assertTrue(result["eligible"])
+        self.assertFalse(result["plus_eligible"])
+        self.assertTrue(result["pro_lite_eligible"])
+        self.assertEqual(result["pro_lite_promo_campaign_id"], "pro-lite-20")
+        self.assertTrue(account["has_pro_lite_promo"])
+        self.assertEqual(account["pro_lite_promo_title"], "Get Pro 100 for $20")
+        self.assertEqual(account["pro_lite_promo_campaign_id"], "pro-lite-20")
+        self.assertEqual(len(account["promo_campaigns"]), 2)
 
     def test_create_team_trial_checkout_uses_saved_campaign_id(self) -> None:
         storage = MemoryStorage(

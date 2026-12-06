@@ -202,6 +202,12 @@ function DrawerBody({
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
             <StatusPill status={account.status} />
             <span className={cn("text-xs font-semibold tracking-wide uppercase text-stone-500", typeTone[type])}>{type}</span>
+            {account.has_pro_lite_promo ? (
+              <span className="inline-flex h-[22px] items-center gap-1 rounded-full bg-violet-50 px-2 text-xs font-medium text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">
+                <Gift className="size-3.5" />
+                {account.pro_lite_promo_title || "Pro 100 优惠"}
+              </span>
+            ) : null}
             {account.has_plus_promo ? (
               <span className="inline-flex h-[22px] items-center gap-1 rounded-full bg-amber-50 px-2 text-xs font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
                 <Gift className="size-3.5" />
@@ -214,6 +220,17 @@ function DrawerBody({
                 {account.team_promo_title || "Team 试用"}
               </span>
             ) : null}
+            {(account.promo_campaigns ?? [])
+              .filter((c) => c.category !== "plus" && c.category !== "team" && c.category !== "pro_lite")
+              .map((c) => (
+                <span
+                  key={`${c.key}-${c.id}`}
+                  className="inline-flex h-[22px] items-center gap-1 rounded-full bg-emerald-50 px-2 text-xs font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                >
+                  <Gift className="size-3.5" />
+                  {c.title || c.id || c.key}
+                </span>
+              ))}
           </div>
         </div>
         <Button variant="ghost" size="icon" className="size-8 rounded-lg" onClick={onClose} title="关闭">
@@ -222,8 +239,36 @@ function DrawerBody({
       </div>
 
       <div className="flex-1 overflow-y-auto px-5 pb-5">
-        {account.has_team_promo || account.has_plus_promo ? (
+        {account.has_team_promo ||
+        account.has_plus_promo ||
+        account.has_pro_lite_promo ||
+        (account.promo_campaigns?.length ?? 0) > 0 ? (
           <Section title="试用优惠">
+            {account.has_pro_lite_promo ? (
+              <div className="mb-3 flex items-center justify-between gap-2 border-b border-stone-100 pb-3 text-[13px]">
+                <div className="min-w-0">
+                  <div className="font-medium text-violet-700 dark:text-violet-300">
+                    Pro 100：{account.pro_lite_promo_title || "Pro 100 优惠"}
+                  </div>
+                  {account.pro_lite_promo_campaign_id ? (
+                    <div className="font-mono text-xs text-stone-400">{account.pro_lite_promo_campaign_id}</div>
+                  ) : null}
+                </div>
+                <a
+                  href={
+                    account.pro_lite_promo_campaign_id
+                      ? `https://chatgpt.com/?promo_campaign=${encodeURIComponent(account.pro_lite_promo_campaign_id)}#pricing`
+                      : "https://chatgpt.com/#pricing"
+                  }
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                >
+                  <ExternalLink className="size-3" />
+                  官网优惠入口
+                </a>
+              </div>
+            ) : null}
             {account.has_team_promo ? (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2 text-[13px]">
@@ -305,18 +350,60 @@ function DrawerBody({
             ) : null}
             {account.has_plus_promo ? (
               <div className={cn("flex items-center justify-between gap-2 text-[13px]", account.has_team_promo && "mt-3 border-t border-stone-100 pt-3")}>
-                <span className="text-amber-700 dark:text-amber-300">{account.promo_title || "Try Plus free for 1 month"}</span>
-                <a
-                  href="https://chatgpt.com/?promo_campaign=plus-1-month-free#pricing"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-xs font-medium text-stone-700 hover:bg-stone-50"
-                >
-                  <ExternalLink className="size-3" />
-                  官网优惠入口
-                </a>
+                {(() => {
+                  const plusCampaign = (account.promo_campaigns ?? []).find((c) => c.category === "plus");
+                  const plusId = plusCampaign?.id || "plus-1-month-free";
+                  return (
+                    <>
+                      <div className="min-w-0">
+                        <div className="text-amber-700 dark:text-amber-300">{account.promo_title || "Try Plus free for 1 month"}</div>
+                        {plusCampaign?.id ? <div className="font-mono text-xs text-stone-400">{plusCampaign.id}</div> : null}
+                      </div>
+                      <a
+                        href={`https://chatgpt.com/?promo_campaign=${encodeURIComponent(plusId)}#pricing`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                      >
+                        <ExternalLink className="size-3" />
+                        官网优惠入口
+                      </a>
+                    </>
+                  );
+                })()}
               </div>
             ) : null}
+            {(account.promo_campaigns ?? [])
+              .filter((c) => c.category !== "plus" && c.category !== "team" && c.category !== "pro_lite")
+              .map((c, idx) => (
+                <div
+                  key={`${c.key}-${c.id}-${idx}`}
+                  className={cn(
+                    "flex items-center justify-between gap-2 text-[13px]",
+                    (account.has_team_promo || account.has_plus_promo || idx > 0) && "mt-3 border-t border-stone-100 pt-3",
+                  )}
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-emerald-700 dark:text-emerald-300">
+                      {(c.category || c.key || "其他").toUpperCase()}：{c.title || c.id || c.key}
+                    </div>
+                    {c.id ? <div className="font-mono text-xs text-stone-400">{c.id}</div> : null}
+                  </div>
+                  <a
+                    href={
+                      c.id
+                        ? `https://chatgpt.com/?promo_campaign=${encodeURIComponent(c.id)}#pricing`
+                        : "https://chatgpt.com/#pricing"
+                    }
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                  >
+                    <ExternalLink className="size-3" />
+                    官网优惠入口
+                  </a>
+                </div>
+              ))}
           </Section>
         ) : null}
 

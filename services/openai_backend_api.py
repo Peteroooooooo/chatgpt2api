@@ -331,6 +331,92 @@ class OpenAIBackendAPI:
         return default_account
 
     @staticmethod
+    def _classify_promo_category(key: str, plan_name: str, campaign_id: str) -> str:
+        key_l = str(key or "").strip().lower()
+        plan_l = str(plan_name or "").strip().lower()
+        cid_l = str(campaign_id or "").strip().lower()
+        if (
+            plan_l == "chatgptprolite"
+            or key_l in {"pro_lite", "prolite", "pro_100", "pro100", "chatgptprolite"}
+            or any(token in cid_l for token in ("pro-lite", "pro_lite", "prolite", "pro-100", "pro_100", "pro100"))
+        ):
+            return "pro_lite"
+        if plan_l in {"chatgptpro", "chatgptpromax"} or key_l in {"pro", "pro_200", "pro_500", "pro_max", "promax"}:
+            return "pro"
+        if plan_l == "chatgptplusplan" or key_l == "plus":
+            return "plus"
+        if plan_l == "chatgptteamplan" or key_l in {"team", "business"}:
+            return "team"
+        if plan_l == "chatgptgoplan" or key_l == "go":
+            return "go"
+        return "other"
+
+    @classmethod
+    def _parse_promo_campaigns(cls, campaigns: Dict[str, Any]) -> list[Dict[str, Any]]:
+        parsed: list[Dict[str, Any]] = []
+        for raw_key, campaign in campaigns.items():
+            key = str(raw_key or "").strip()
+            if campaign is None:
+                continue
+            if not isinstance(campaign, dict):
+                raise RuntimeError(f"eligible_promo_campaigns.{key} is not an object")
+            if not campaign:
+                continue
+            metadata = campaign.get("metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
+            plan_name = str(metadata.get("plan_name") or "").strip()
+            campaign_id = str(campaign.get("id") or metadata.get("promo_campaign_id") or "").strip()
+            category = cls._classify_promo_category(key, plan_name, campaign_id)
+            title = str(
+                metadata.get("title")
+                or metadata.get("promotion_type_label")
+                or metadata.get("summary")
+                or campaign_id
+                or key
+            ).strip()
+            summary = str(metadata.get("summary") or "").strip()
+            promotion_type_label = str(metadata.get("promotion_type_label") or "").strip()
+
+            discount_percentage: Optional[float] = None
+            discount = metadata.get("discount")
+            if isinstance(discount, dict) and discount.get("percentage") is not None:
+                try:
+                    discount_percentage = float(discount.get("percentage"))
+                    if discount_percentage.is_integer():
+                        discount_percentage = int(discount_percentage)
+                except (TypeError, ValueError):
+                    discount_percentage = None
+
+            duration_num_periods: Optional[int] = None
+            duration_period = ""
+            duration = metadata.get("duration")
+            if isinstance(duration, dict):
+                if duration.get("num_periods") is not None:
+                    try:
+                        duration_num_periods = int(duration.get("num_periods"))
+                    except (TypeError, ValueError):
+                        duration_num_periods = None
+                duration_period = str(duration.get("period") or "").strip()
+
+            expires_at_raw = campaign.get("offer_eligibility_expires_at")
+            expires_at = str(expires_at_raw).strip() if expires_at_raw else None
+
+            parsed.append({
+                "key": key,
+                "category": category,
+                "id": campaign_id,
+                "plan_name": plan_name,
+                "title": title,
+                "summary": summary,
+                "promotion_type_label": promotion_type_label,
+                "discount_percentage": discount_percentage,
+                "duration_num_periods": duration_num_periods,
+                "duration_period": duration_period,
+                "expires_at": expires_at,
+            })
+        return parsed
+
+    @staticmethod
     def _extract_promo_campaign(campaigns: Dict[str, Any], key: str, default_title: str) -> tuple[bool, str, str]:
         campaign = campaigns.get(key)
         if campaign is not None and not isinstance(campaign, dict):
@@ -345,7 +431,7 @@ class OpenAIBackendAPI:
         return True, title, campaign_id
 
     def get_trial_eligibilities(self) -> Dict[str, Any]:
-        """Return definitive Plus and Team trial eligibility results for this account.
+        """Return definitive promo eligibility results for this account across all plans.
 
         A missing or malformed eligibility node is treated as an upstream error,
         not as an ineligible account. This distinction prevents transient API or
@@ -375,18 +461,29 @@ class OpenAIBackendAPI:
         if not isinstance(campaigns, dict):
             raise RuntimeError("eligible_promo_campaigns is not an object")
 
+        promo_campaigns = self._parse_promo_campaigns(campaigns)
+
         plus_eligible, plus_title, _ = self._extract_promo_campaign(campaigns, "plus", "1-month free trial")
         team_eligible, team_title, team_campaign_id = self._extract_promo_campaign(
             campaigns,
             "team",
             "Try Business free for 1 month",
         )
+        pro_lite_item = next((c for c in promo_campaigns if c["category"] == "pro_lite"), None)
+        pro_lite_eligible = pro_lite_item is not None
+        pro_lite_title = str(pro_lite_item["title"] or "Pro 100 promo") if pro_lite_item else ""
+        pro_lite_campaign_id = str(pro_lite_item["id"] or "") if pro_lite_item else ""
+
         return {
             "eligible": plus_eligible,
             "title": plus_title,
             "team_eligible": team_eligible,
             "team_title": team_title,
             "team_campaign_id": team_campaign_id,
+            "pro_lite_eligible": pro_lite_eligible,
+            "pro_lite_title": pro_lite_title,
+            "pro_lite_campaign_id": pro_lite_campaign_id,
+            "promo_campaigns": promo_campaigns,
         }
 
     def get_plus_trial_eligibility(self) -> Dict[str, Any]:

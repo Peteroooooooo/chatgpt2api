@@ -47,6 +47,10 @@ export type Account = {
   has_team_promo?: boolean;
   team_promo_title?: string | null;
   team_promo_campaign_id?: string | null;
+  has_pro_lite_promo?: boolean;
+  pro_lite_promo_title?: string | null;
+  pro_lite_promo_campaign_id?: string | null;
+  promo_campaigns?: PromoCampaign[];
   promo_checked_at?: string | null;
   chat_test_status?: "未测试" | "可用" | "不可用" | "测试失败";
   chat_test_checked_at?: string | null;
@@ -124,6 +128,20 @@ type AccountUpdateResponse = {
   items: Account[];
 };
 
+export type PromoCampaign = {
+  key: string;
+  category: "plus" | "team" | "pro_lite" | "pro" | "go" | "other" | string;
+  id: string;
+  plan_name: string;
+  title: string;
+  summary?: string;
+  promotion_type_label?: string;
+  discount_percentage?: number | null;
+  duration_num_periods?: number | null;
+  duration_period?: string;
+  expires_at?: string | null;
+};
+
 export type PlusTrialEligibilityResult = {
   access_token: string;
   eligible: boolean | null;
@@ -132,6 +150,10 @@ export type PlusTrialEligibilityResult = {
   team_eligible?: boolean | null;
   team_promo_title?: string;
   team_promo_campaign_id?: string;
+  pro_lite_eligible?: boolean | null;
+  pro_lite_promo_title?: string;
+  pro_lite_promo_campaign_id?: string;
+  promo_campaigns?: PromoCampaign[];
   checked_at: string | null;
   error: string | null;
 };
