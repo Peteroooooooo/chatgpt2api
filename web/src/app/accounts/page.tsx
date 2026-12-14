@@ -58,6 +58,15 @@ type Confirm = { title: string; description: string; confirmLabel: string; run: 
 
 const errorText = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
 
+function hasPromoEligibility(item: Account) {
+  return Boolean(
+    item.has_plus_promo ||
+      item.has_team_promo ||
+      item.has_pro_lite_promo ||
+      (item.promo_campaigns?.length ?? 0) > 0,
+  );
+}
+
 function pollProgress(
   fetcher: (id: string) => Promise<RefreshProgressResponse>,
   progressId: string,
@@ -109,6 +118,7 @@ function AccountsPageContent() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState("all");
+  const [promoOnly, setPromoOnly] = useState(false);
   const [statusFilter, setStatusFilter] = useState<AccountStatus | "">("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState("20");
@@ -173,6 +183,7 @@ function AccountsPageContent() {
     [accounts],
   );
   const typeOptions = useMemo(() => Array.from(new Set(accounts.map(accountType))).sort(), [accounts]);
+  const promoCount = useMemo(() => accounts.filter(hasPromoEligibility).length, [accounts]);
   const abnormalTokens = useMemo(() => accounts.filter((item) => item.status === "异常").map((item) => item.access_token), [accounts]);
 
   const filtered = useMemo(() => {
@@ -181,9 +192,10 @@ function AccountsPageContent() {
       (item) =>
         (!statusFilter || item.status === statusFilter) &&
         (typeFilter === "all" || accountType(item) === typeFilter) &&
+        (!promoOnly || hasPromoEligibility(item)) &&
         (!q || (item.email ?? "").toLowerCase().includes(q) || item.access_token.toLowerCase().includes(q)),
     );
-  }, [accounts, query, statusFilter, typeFilter]);
+  }, [accounts, query, statusFilter, typeFilter, promoOnly]);
 
   const size = Number(pageSize);
   const pageCount = Math.max(1, Math.ceil(filtered.length / size));
@@ -634,6 +646,30 @@ function AccountsPageContent() {
                 ))}
               </SelectContent>
             </Select>
+            <Button
+              type="button"
+              variant="outline"
+              aria-pressed={promoOnly}
+              onClick={() => setFilter(() => setPromoOnly((prev) => !prev))}
+              className={cn(
+                "h-9 rounded-lg border-stone-200 bg-white px-3 text-stone-600 hover:text-stone-900",
+                promoOnly &&
+                  "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100/80 hover:text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300",
+              )}
+            >
+              <Gift className="size-4" />
+              有试用资格
+              <span
+                className={cn(
+                  "rounded-full px-1.5 py-0.5 text-xs tabular-nums",
+                  promoOnly
+                    ? "bg-amber-200/70 text-amber-900 dark:bg-amber-500/25 dark:text-amber-200"
+                    : "bg-stone-100 text-stone-500",
+                )}
+              >
+                {promoCount}
+              </span>
+            </Button>
           </div>
         )}
 

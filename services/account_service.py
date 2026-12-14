@@ -1972,6 +1972,84 @@ class AccountService:
             return False
         return self._is_session_ended_refresh_error(str(account.get("last_token_refresh_error") or ""))
 
+    @staticmethod
+    def _promo_campaign_title(item: dict[str, Any], default_title: str) -> str:
+        return str(
+            item.get("title")
+            or item.get("promotion_type_label")
+            or item.get("summary")
+            or item.get("id")
+            or item.get("key")
+            or default_title
+        ).strip()
+
+    def _build_piggyback_promo_updates(
+        self,
+        current_account: dict[str, Any],
+        promo_eligibility: dict[str, Any],
+    ) -> dict[str, Any]:
+        now_utc = datetime.now(timezone.utc)
+        raw_fresh = promo_eligibility.get("promo_campaigns")
+        merged: list[dict[str, Any]] = (
+            [dict(c) for c in raw_fresh if isinstance(c, dict)]
+            if isinstance(raw_fresh, list)
+            else []
+        )
+        seen_ids: set[str] = set()
+        seen_keys: set[str] = set()
+        for item in merged:
+            cid = str(item.get("id") or "").strip().lower()
+            ckey = str(item.get("key") or "").strip().lower()
+            if cid:
+                seen_ids.add(cid)
+            if ckey:
+                seen_keys.add(ckey)
+
+        existing_campaigns = current_account.get("promo_campaigns")
+        if isinstance(existing_campaigns, list):
+            for item in existing_campaigns:
+                if not isinstance(item, dict) or item.get("source") != "check_coupon":
+                    continue
+                expires_at = self._parse_time(item.get("expires_at"))
+                if expires_at is not None and expires_at < now_utc:
+                    continue
+                cid = str(item.get("id") or "").strip().lower()
+                ckey = str(item.get("key") or "").strip().lower()
+                if (cid and cid in seen_ids) or (ckey and ckey in seen_keys):
+                    continue
+                if cid:
+                    seen_ids.add(cid)
+                if ckey:
+                    seen_keys.add(ckey)
+                merged.append(dict(item))
+
+        plus_item = next((c for c in merged if c.get("category") == "plus"), None)
+        plus_eligible = plus_item is not None
+        plus_title = self._promo_campaign_title(plus_item, "1-month free trial") if plus_item else ""
+
+        team_item = next((c for c in merged if c.get("category") == "team"), None)
+        team_eligible = team_item is not None
+        team_title = self._promo_campaign_title(team_item, "Try Business free for 1 month") if team_item else ""
+        team_campaign_id = str(team_item.get("id") or "") if team_item else ""
+
+        pro_lite_item = next((c for c in merged if c.get("category") == "pro_lite"), None)
+        pro_lite_eligible = pro_lite_item is not None
+        pro_lite_title = self._promo_campaign_title(pro_lite_item, "Pro 100 promo") if pro_lite_item else ""
+        pro_lite_campaign_id = str(pro_lite_item.get("id") or "") if pro_lite_item else ""
+
+        return {
+            "has_plus_promo": plus_eligible,
+            "promo_title": plus_title,
+            "has_team_promo": team_eligible,
+            "team_promo_title": team_title,
+            "team_promo_campaign_id": team_campaign_id,
+            "has_pro_lite_promo": pro_lite_eligible,
+            "pro_lite_promo_title": pro_lite_title,
+            "pro_lite_promo_campaign_id": pro_lite_campaign_id,
+            "promo_campaigns": merged,
+            "promo_checked_at": self._now(),
+        }
+
     def fetch_remote_info(
         self,
         access_token: str,
@@ -2031,9 +2109,19 @@ class AccountService:
                     self.remove_invalid_token(active_token, event)
                 raise
         self._record_refresh_success(active_token)
-        return self.update_account(active_token, self._hold_image_cooldown(active_token, result))
+        updates = dict(result) if isinstance(result, dict) else {}
+        promo_eligibility = updates.pop("promo_eligibility", None)
+        if isinstance(promo_eligibility, dict):
+            current_account = self.get_account(active_token) or {}
+            updates.update(self._build_piggyback_promo_updates(current_account, promo_eligibility))
+        return self.update_account(active_token, self._hold_image_cooldown(active_token, updates))
 
-    def check_plus_trial_eligibility(self, access_token: str) -> dict[str, Any]:
+    def check_plus_trial_eligibility(
+        self,
+        access_token: str,
+        *,
+        coupon_slugs: list[dict[str, Any]] | list[str] | None = None,
+    ) -> dict[str, Any]:
         """Check and persist definitive Plus and Team trial eligibility results.
 
         Upstream failures are allowed to propagate. In that case this method does
@@ -2046,13 +2134,28 @@ class AccountService:
             access_token,
             event="plus_trial_eligibility:preflight",
         ) or access_token
-        from services.openai_backend_api import OpenAIBackendAPI
+        from services.openai_backend_api import InvalidAccessTokenError, OpenAIBackendAPI
 
-        backend = OpenAIBackendAPI(active_token)
+        def _fetch(token: str) -> dict[str, Any]:
+            backend = OpenAIBackendAPI(token)
+            try:
+                return backend.get_trial_eligibilities(coupon_slugs=coupon_slugs)
+            finally:
+                backend.close()
+
         try:
-            result = backend.get_trial_eligibilities()
-        finally:
-            backend.close()
+            result = _fetch(active_token)
+        except InvalidAccessTokenError:
+            refreshed_token = self.refresh_access_token(
+                active_token,
+                force=True,
+                event="plus_trial_eligibility:invalid_access_token",
+            )
+            if refreshed_token and refreshed_token != active_token:
+                active_token = refreshed_token
+                result = _fetch(active_token)
+            else:
+                raise
 
         plus_eligible = bool(result.get("eligible"))
         plus_title = str(result.get("title") or "") if plus_eligible else ""

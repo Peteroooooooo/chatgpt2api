@@ -14,6 +14,7 @@ import type { Account } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 import { accountType, ago, shortToken, statusTone, testChipMeta, typeTone, until, type TestStatus } from "../lib/format";
+import { getDisplayPromoCampaigns, getPromoStyle } from "../lib/promo-style";
 
 export type RowBusy = {
   refreshing: Set<string>;
@@ -223,35 +224,19 @@ export function AccountsTable({ rows, selected, busy, actions, onToggle, onToggl
                       <KeyRound className="size-3.5" />
                     </span>
                   ) : null}
-                  {account.has_pro_lite_promo ? (
-                    <span title={`Pro 100：${account.pro_lite_promo_title || "有 Pro 100 优惠资格"}`} className="shrink-0 text-violet-600 dark:text-violet-400">
-                      <Gift className="size-3.5" />
-                    </span>
-                  ) : null}
-                  {account.has_plus_promo ? (
-                    <span title={`Plus：${account.promo_title || "有 Plus 试用资格"}`} className="shrink-0 text-amber-600 dark:text-amber-400">
-                      <Gift className="size-3.5" />
-                    </span>
-                  ) : null}
-                  {account.has_team_promo ? (
-                    <span title={`Team：${account.team_promo_title || "有 Team 试用资格"}`} className="shrink-0 text-sky-600 dark:text-sky-400">
-                      <Gift className="size-3.5" />
-                    </span>
-                  ) : null}
-                  {(() => {
-                    const extraPromos = (account.promo_campaigns ?? []).filter(
-                      (c) => c.category !== "plus" && c.category !== "team" && c.category !== "pro_lite",
-                    );
-                    if (extraPromos.length === 0) return null;
-                    const tip = extraPromos
-                      .map((c) => `${(c.category || c.key || "活动").toUpperCase()}：${c.title || c.id}`)
-                      .join(" / ");
+                  {getDisplayPromoCampaigns(account).map((campaign, idx) => {
+                    const style = getPromoStyle(campaign);
+                    const tip = `${style.shortLabel}：${campaign.title || campaign.id || campaign.key}`;
                     return (
-                      <span title={tip} className="shrink-0 text-emerald-600 dark:text-emerald-400">
+                      <span
+                        key={`${campaign.key}-${campaign.id}-${idx}`}
+                        title={tip}
+                        className={cn("shrink-0", style.iconClass)}
+                      >
                         <Gift className="size-3.5" />
                       </span>
                     );
-                  })()}
+                  })}
                 </div>
                 <div className="mt-px flex items-center gap-1.5 text-xs text-stone-400">
                   <span className="font-mono">{shortToken(token)}</span>

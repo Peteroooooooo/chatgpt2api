@@ -8,10 +8,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
-import { createTeamTrialCheckout, type Account, type AccountStatus } from "@/lib/api";
+import { createTeamTrialCheckout, type Account, type AccountStatus, type PromoCampaign } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 import { accountType, ago, copyText, featureLabel, fullTime, shortToken, STATUS_ORDER, typeTone, until, untilPlain } from "../lib/format";
+import { getDisplayPromoCampaigns, getPromoStyle } from "../lib/promo-style";
 import { StatusPill, TestChip, type RowActions, type RowBusy } from "./accounts-table";
 
 type AccountDrawerProps = {
@@ -52,6 +53,59 @@ function ErrorBox({ children }: { children: ReactNode }) {
   return (
     <div className="mt-2 rounded-lg bg-rose-50 px-2.5 py-2 text-xs break-all text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">
       {children}
+    </div>
+  );
+}
+
+function formatPromoDiscount(campaign: PromoCampaign): string | null {
+  if (typeof campaign.discount_percentage === "number" && Number.isFinite(campaign.discount_percentage)) {
+    return `${campaign.discount_percentage}% off`;
+  }
+  if (typeof campaign.discount_amount === "number" && Number.isFinite(campaign.discount_amount)) {
+    const currency = (campaign.discount_currency ?? "").trim().toUpperCase();
+    return currency ? `-${campaign.discount_amount} ${currency}` : `-${campaign.discount_amount}`;
+  }
+  return null;
+}
+
+function formatPromoDuration(num?: number | null, period?: string | null): string | null {
+  if (!num || num <= 0) return null;
+  const normalized = (period ?? "").trim().toLowerCase();
+  if (!normalized) return `${num} 期`;
+  const unitMap: Record<string, string> = {
+    month: "个月",
+    months: "个月",
+    week: "周",
+    weeks: "周",
+    day: "天",
+    days: "天",
+    year: "年",
+    years: "年",
+  };
+  const unit = unitMap[normalized];
+  return unit ? `${num}${unit}` : `${num} ${period}`;
+}
+
+function PromoMeta({ campaign }: { campaign?: PromoCampaign }) {
+  if (!campaign) return null;
+  const discount = formatPromoDiscount(campaign);
+  const duration = formatPromoDuration(campaign.duration_num_periods, campaign.duration_period);
+  const hasExpiry = Boolean(campaign.expires_at);
+  const isCouponProbe = campaign.source === "check_coupon";
+  if (!discount && !duration && !hasExpiry && !isCouponProbe) return null;
+
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-stone-500">
+      {discount ? (
+        <span className="rounded bg-stone-100 px-1.5 py-0.5 font-medium text-stone-700 tabular-nums">{discount}</span>
+      ) : null}
+      {duration ? <span>时长 {duration}</span> : null}
+      {hasExpiry ? <span title={fullTime(campaign.expires_at)}>到期 {untilPlain(campaign.expires_at)}</span> : null}
+      {isCouponProbe ? (
+        <span className="rounded bg-amber-50 px-1.5 py-0.5 font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+          隐藏码探测
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -202,35 +256,21 @@ function DrawerBody({
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
             <StatusPill status={account.status} />
             <span className={cn("text-xs font-semibold tracking-wide uppercase text-stone-500", typeTone[type])}>{type}</span>
-            {account.has_pro_lite_promo ? (
-              <span className="inline-flex h-[22px] items-center gap-1 rounded-full bg-violet-50 px-2 text-xs font-medium text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">
-                <Gift className="size-3.5" />
-                {account.pro_lite_promo_title || "Pro 100 优惠"}
-              </span>
-            ) : null}
-            {account.has_plus_promo ? (
-              <span className="inline-flex h-[22px] items-center gap-1 rounded-full bg-amber-50 px-2 text-xs font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
-                <Gift className="size-3.5" />
-                {account.promo_title || "Plus 试用"}
-              </span>
-            ) : null}
-            {account.has_team_promo ? (
-              <span className="inline-flex h-[22px] items-center gap-1 rounded-full bg-sky-50 px-2 text-xs font-medium text-sky-700 dark:bg-sky-500/15 dark:text-sky-300">
-                <Gift className="size-3.5" />
-                {account.team_promo_title || "Team 试用"}
-              </span>
-            ) : null}
-            {(account.promo_campaigns ?? [])
-              .filter((c) => c.category !== "plus" && c.category !== "team" && c.category !== "pro_lite")
-              .map((c) => (
+            {getDisplayPromoCampaigns(account).map((c, idx) => {
+              const style = getPromoStyle(c);
+              return (
                 <span
-                  key={`${c.key}-${c.id}`}
-                  className="inline-flex h-[22px] items-center gap-1 rounded-full bg-emerald-50 px-2 text-xs font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                  key={`${c.key}-${c.id}-${idx}`}
+                  className={cn(
+                    "inline-flex h-[22px] items-center gap-1 rounded-full px-2 text-xs font-medium",
+                    style.pillClass,
+                  )}
                 >
                   <Gift className="size-3.5" />
                   {c.title || c.id || c.key}
                 </span>
-              ))}
+              );
+            })}
           </div>
         </div>
         <Button variant="ghost" size="icon" className="size-8 rounded-lg" onClick={onClose} title="关闭">
@@ -246,37 +286,63 @@ function DrawerBody({
           <Section title="试用优惠">
             {account.has_pro_lite_promo ? (
               <div className="mb-3 flex items-center justify-between gap-2 border-b border-stone-100 pb-3 text-[13px]">
-                <div className="min-w-0">
-                  <div className="font-medium text-violet-700 dark:text-violet-300">
-                    Pro 100：{account.pro_lite_promo_title || "Pro 100 优惠"}
-                  </div>
-                  {account.pro_lite_promo_campaign_id ? (
-                    <div className="font-mono text-xs text-stone-400">{account.pro_lite_promo_campaign_id}</div>
-                  ) : null}
-                </div>
-                <a
-                  href={
-                    account.pro_lite_promo_campaign_id
-                      ? `https://chatgpt.com/?promo_campaign=${encodeURIComponent(account.pro_lite_promo_campaign_id)}#pricing`
-                      : "https://chatgpt.com/#pricing"
-                  }
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-xs font-medium text-stone-700 hover:bg-stone-50"
-                >
-                  <ExternalLink className="size-3" />
-                  官网优惠入口
-                </a>
+                {(() => {
+                  const proLiteCampaign = (account.promo_campaigns ?? []).find(
+                    (c) =>
+                      c.category === "pro_lite" ||
+                      (Boolean(account.pro_lite_promo_campaign_id) && c.id === account.pro_lite_promo_campaign_id),
+                  );
+                  return (
+                    <>
+                      <div className="min-w-0">
+                        <div className="font-medium text-violet-700 dark:text-violet-300">
+                          Pro 100：{account.pro_lite_promo_title || "Pro 100 优惠"}
+                        </div>
+                        {account.pro_lite_promo_campaign_id ? (
+                          <div className="font-mono text-xs text-stone-400">{account.pro_lite_promo_campaign_id}</div>
+                        ) : null}
+                        <PromoMeta campaign={proLiteCampaign} />
+                      </div>
+                      <a
+                        href={
+                          account.pro_lite_promo_campaign_id
+                            ? `https://chatgpt.com/?promo_campaign=${encodeURIComponent(account.pro_lite_promo_campaign_id)}#pricing`
+                            : "https://chatgpt.com/#pricing"
+                        }
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                      >
+                        <ExternalLink className="size-3" />
+                        官网优惠入口
+                      </a>
+                    </>
+                  );
+                })()}
               </div>
             ) : null}
             {account.has_team_promo ? (
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2 text-[13px]">
-                  <span className="font-medium text-sky-700 dark:text-sky-300">
-                    {account.team_promo_title || "Try Business free for 1 month"}
-                  </span>
-                  <span className="font-mono text-xs text-stone-400">{account.team_promo_campaign_id || "team-1-month-free"}</span>
-                </div>
+                {(() => {
+                  const teamCampaign = (account.promo_campaigns ?? []).find(
+                    (c) =>
+                      c.category === "team" ||
+                      (Boolean(account.team_promo_campaign_id) && c.id === account.team_promo_campaign_id),
+                  );
+                  return (
+                    <div>
+                      <div className="flex items-center justify-between gap-2 text-[13px]">
+                        <span className="font-medium text-sky-700 dark:text-sky-300">
+                          {account.team_promo_title || "Try Business free for 1 month"}
+                        </span>
+                        <span className="font-mono text-xs text-stone-400">
+                          {account.team_promo_campaign_id || "team-1-month-free"}
+                        </span>
+                      </div>
+                      <PromoMeta campaign={teamCampaign} />
+                    </div>
+                  );
+                })()}
                 <div className="grid grid-cols-[1fr_72px_84px] gap-2">
                   <Input
                     value={workspaceName}
@@ -353,11 +419,22 @@ function DrawerBody({
                 {(() => {
                   const plusCampaign = (account.promo_campaigns ?? []).find((c) => c.category === "plus");
                   const plusId = plusCampaign?.id || "plus-1-month-free";
+                  const plusStyle = getPromoStyle(
+                    plusCampaign ?? {
+                      category: "plus",
+                      key: "plus",
+                      id: plusId,
+                      title: account.promo_title || "Try Plus free for 1 month",
+                    },
+                  );
                   return (
                     <>
                       <div className="min-w-0">
-                        <div className="text-amber-700 dark:text-amber-300">{account.promo_title || "Try Plus free for 1 month"}</div>
+                        <div className={cn("font-medium", plusStyle.titleClass)}>
+                          {account.promo_title || "Try Plus free for 1 month"}
+                        </div>
                         {plusCampaign?.id ? <div className="font-mono text-xs text-stone-400">{plusCampaign.id}</div> : null}
+                        <PromoMeta campaign={plusCampaign} />
                       </div>
                       <a
                         href={`https://chatgpt.com/?promo_campaign=${encodeURIComponent(plusId)}#pricing`}
@@ -373,21 +450,44 @@ function DrawerBody({
                 })()}
               </div>
             ) : null}
-            {(account.promo_campaigns ?? [])
-              .filter((c) => c.category !== "plus" && c.category !== "team" && c.category !== "pro_lite")
-              .map((c, idx) => (
+            {(() => {
+              const allCampaigns = account.promo_campaigns ?? [];
+              const primaryProLite = account.has_pro_lite_promo
+                ? allCampaigns.find(
+                    (c) =>
+                      c.category === "pro_lite" ||
+                      (Boolean(account.pro_lite_promo_campaign_id) && c.id === account.pro_lite_promo_campaign_id),
+                  )
+                : undefined;
+              const primaryTeam = account.has_team_promo
+                ? allCampaigns.find(
+                    (c) =>
+                      c.category === "team" ||
+                      (Boolean(account.team_promo_campaign_id) && c.id === account.team_promo_campaign_id),
+                  )
+                : undefined;
+              const primaryPlus = account.has_plus_promo
+                ? allCampaigns.find((c) => c.category === "plus")
+                : undefined;
+              const shownPrimary = new Set([primaryProLite, primaryTeam, primaryPlus].filter(Boolean));
+              const extraCampaigns = allCampaigns.filter((c) => !shownPrimary.has(c));
+              return extraCampaigns.map((c, idx) => {
+                const style = getPromoStyle(c);
+                return (
                 <div
                   key={`${c.key}-${c.id}-${idx}`}
                   className={cn(
                     "flex items-center justify-between gap-2 text-[13px]",
-                    (account.has_team_promo || account.has_plus_promo || idx > 0) && "mt-3 border-t border-stone-100 pt-3",
+                    (account.has_pro_lite_promo || account.has_team_promo || account.has_plus_promo || idx > 0) &&
+                      "mt-3 border-t border-stone-100 pt-3",
                   )}
                 >
                   <div className="min-w-0">
-                    <div className="font-medium text-emerald-700 dark:text-emerald-300">
-                      {(c.category || c.key || "其他").toUpperCase()}：{c.title || c.id || c.key}
+                    <div className={cn("font-medium", style.titleClass)}>
+                      {style.shortLabel}：{c.title || c.id || c.key}
                     </div>
                     {c.id ? <div className="font-mono text-xs text-stone-400">{c.id}</div> : null}
+                    <PromoMeta campaign={c} />
                   </div>
                   <a
                     href={
@@ -403,7 +503,15 @@ function DrawerBody({
                     官网优惠入口
                   </a>
                 </div>
-              ))}
+                );
+              });
+            })()}
+            {account.promo_checked_at ? (
+              <div className="mt-3 border-t border-stone-100 pt-2 text-xs text-stone-400">
+                最近检测{" "}
+                <span title={fullTime(account.promo_checked_at)}>{ago(account.promo_checked_at)}</span>
+              </div>
+            ) : null}
           </Section>
         ) : null}
 
@@ -519,6 +627,12 @@ function DrawerBody({
               ["来源", account.source_type || "web"],
               ["添加时间", fullTime(account.created_at)],
               ["最近使用", ago(account.last_used_at)],
+              [
+                "试用检测",
+                <span key="v" title={fullTime(account.promo_checked_at)}>
+                  {ago(account.promo_checked_at)}
+                </span>,
+              ],
               ["成功 / 失败", `${account.success} / ${account.fail}`],
               ["生图中", `${account.image_inflight ?? 0} 个`],
             ]}

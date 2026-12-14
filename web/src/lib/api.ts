@@ -128,6 +128,12 @@ type AccountUpdateResponse = {
   items: Account[];
 };
 
+export interface PromoCouponSlug {
+  slug: string;
+  label: string;
+  enabled: boolean;
+}
+
 export type PromoCampaign = {
   key: string;
   category: "plus" | "team" | "pro_lite" | "pro" | "go" | "other" | string;
@@ -140,6 +146,10 @@ export type PromoCampaign = {
   duration_num_periods?: number | null;
   duration_period?: string;
   expires_at?: string | null;
+  source?: string;
+  discount_amount?: number | null;
+  discount_currency?: string | null;
+  credit_grant?: unknown;
 };
 
 export type PlusTrialEligibilityResult = {
@@ -1131,6 +1141,9 @@ export async function resolveMailbox(email: string) {
 export type KeeperSettings = {
   patrol_enabled: boolean;
   patrol_time: string;
+  patrol_check_trials: boolean;
+  promo_coupon_probe_enabled: boolean;
+  promo_coupon_slugs: PromoCouponSlug[];
   auto_relogin_enabled: boolean;
   relogin_without_password: boolean;
   relogin_cooldown_hours: number;
@@ -1174,12 +1187,14 @@ export type PatrolEntry = {
   token: string;
   status_before?: string | null;
   status_after?: string | null;
-  actions?: Array<"refresh" | "relogin">;
+  actions?: Array<"refresh" | "relogin" | "trial_check" | string>;
   result: PatrolResult;
   error?: string;
   refresh_error?: string;
   has_refresh_token?: boolean;
   has_password?: boolean;
+  promo_found?: string[];
+  trial_check_error?: string;
 };
 
 export type PatrolRunDetail = PatrolRun & {

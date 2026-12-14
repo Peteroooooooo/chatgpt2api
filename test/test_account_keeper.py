@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from services.account_keeper import AccountKeeper
+from services.account_keeper import AccountKeeper, DEFAULT_PROMO_COUPON_SLUGS
 from services.account_service import AccountService
 from test.test_account_export import MemoryStorage, make_jwt
 
@@ -27,6 +27,9 @@ class PatrolService(AccountService):
         self.signups: list[tuple[str, str]] = []
         self.signup_result = {"ok": True, "created": True, "password_set": True}
         self.unregistered: set[str] = set()
+        self.trial_checks: list[tuple[str, object]] = []
+        self.trial_result: dict = {"eligible": False, "promo_campaigns": []}
+        self.trial_error: Exception | None = None
 
     def relogin_credentials(self, account):
         email = str(account.get("email") or "")
@@ -63,6 +66,12 @@ class PatrolService(AccountService):
     def refresh_accounts(self, access_tokens, progress_id=None, defer_invalid_removal=True):
         return {"refreshed": 0, "errors": [], "items": self.list_accounts(), "relogined": 0}
 
+    def check_plus_trial_eligibility(self, access_token, *, coupon_slugs=None):
+        self.trial_checks.append((access_token, coupon_slugs))
+        if self.trial_error is not None:
+            raise self.trial_error
+        return dict(self.trial_result)
+
 
 class KeeperTests(unittest.TestCase):
     def setUp(self):
@@ -94,7 +103,7 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual(account["refresh_token"], "rt-new")
         self.assertEqual(account["status"], "正常")
         run = keeper.get_run(summary["id"])
-        self.assertEqual(run["entries"][0]["actions"], ["refresh", "relogin"])
+        self.assertEqual(run["entries"][0]["actions"], ["refresh", "relogin", "trial_check"])
 
     def test_failed_relogin_keeps_account_and_password(self):
         service = PatrolService(
@@ -183,7 +192,7 @@ class KeeperTests(unittest.TestCase):
         summary = keeper.run_patrol("test")
         self.assertEqual(summary["counts"], {"relogged_in": 1})
         self.assertEqual(service.logins, ["g@duck.com"])
-        self.assertEqual(keeper.get_run(summary["id"])["entries"][0]["actions"], ["refresh", "relogin_email_code"])
+        self.assertEqual(keeper.get_run(summary["id"])["entries"][0]["actions"], ["refresh", "relogin_email_code", "trial_check"])
 
         service = PatrolService([{"access_token": token("h"), "session_token": "st", "email": "h@other.com", "status": "异常"}], routed_domain="duck.com")
         service.force_renew = lambda tok, event="patrol": (tok, "session_token: 401")
@@ -563,6 +572,137 @@ class KeeperTests(unittest.TestCase):
         account = service.get_account(service.find_token_by_email("browser@040601.xyz"))
         self.assertEqual(account["refresh_token"], "rt-browser")
         self.assertEqual(account["session_token"], "sess-browser")
+
+    def test_promo_coupon_slugs_settings_sanitization_dedupe_and_persistence(self):
+        service = PatrolService([])
+        keeper = self.keeper(service)
+        defaults = keeper.get_settings()
+        self.assertTrue(defaults["patrol_check_trials"])
+        self.assertTrue(defaults["promo_coupon_probe_enabled"])
+        self.assertEqual(defaults["promo_coupon_slugs"], DEFAULT_PROMO_COUPON_SLUGS)
+        self.assertEqual(len(defaults["promo_coupon_slugs"]), 8)
+
+        updated = keeper.update_settings({
+            "promo_coupon_slugs": [
+                {"slug": "  plus-1-month-free  ", "label": "自定义 Plus", "enabled": True},
+                {"slug": "PLUS-1-MONTH-FREE", "label": "Duplicate Should Drop", "enabled": False},
+                {"slug": "   ", "label": "Empty"},
+                {"slug": "bad slug/with spaces", "label": "Invalid"},
+                "team_seats_promo",
+                {"slug": "go-1-month-free", "label": "", "enabled": False},
+                12345,
+            ],
+        })
+        expected = [
+            {"slug": "plus-1-month-free", "label": "自定义 Plus", "enabled": True},
+            {"slug": "team_seats_promo", "label": "team_seats_promo", "enabled": True},
+            {"slug": "go-1-month-free", "label": "go-1-month-free", "enabled": False},
+        ]
+        self.assertEqual(updated["promo_coupon_slugs"], expected)
+
+        reloaded = self.keeper(PatrolService([])).get_settings()
+        self.assertEqual(reloaded["promo_coupon_slugs"], expected)
+
+    def test_get_enabled_promo_coupon_slugs_master_toggle(self):
+        keeper = self.keeper(PatrolService([]))
+        enabled_default = keeper.get_enabled_promo_coupon_slugs()
+        self.assertEqual(
+            [item["slug"] for item in enabled_default],
+            [
+                "plus-1-month-free",
+                "team-1-month-free",
+                "plus-1-month-50-pct-off",
+                "plus-2-months-50-pct-off",
+                "plus-3-months-50-pct-off",
+            ],
+        )
+
+        keeper.update_settings({"promo_coupon_probe_enabled": False})
+        self.assertEqual(keeper.get_enabled_promo_coupon_slugs(), [])
+
+        keeper.update_settings({"promo_coupon_probe_enabled": True})
+        self.assertEqual(len(keeper.get_enabled_promo_coupon_slugs()), 5)
+
+    def test_patrol_healthy_account_without_rt_runs_trial_check(self):
+        tok = token("healthy-no-rt")
+        service = PatrolService([{"access_token": tok, "email": "nort@x.com", "status": "正常"}])
+        service.trial_result = {
+            "eligible": True,
+            "promo_campaigns": [{"id": "plus-1-month-free", "key": "plus"}],
+        }
+        keeper = self.keeper(service)
+        entry = keeper.check_account(tok, keeper.get_settings())
+        self.assertEqual(entry["result"], "ok")
+        self.assertIn("trial_check", entry["actions"])
+        self.assertEqual(entry["promo_found"], ["plus-1-month-free"])
+        self.assertEqual(len(service.trial_checks), 1)
+        called_token, called_slugs = service.trial_checks[0]
+        self.assertEqual(called_token, tok)
+        self.assertEqual(len(called_slugs), 5)
+
+    def test_patrol_verified_account_with_coupon_probe_off_skips_redundant_call(self):
+        tok = token("verified-off")
+        service = PatrolService([
+            {
+                "access_token": tok,
+                "refresh_token": "rt-v",
+                "email": "v@x.com",
+                "status": "正常",
+                "promo_campaigns": [{"id": "camp-from-verify", "key": "plus"}],
+            }
+        ])
+        keeper = self.keeper(service)
+        settings = keeper.update_settings({"promo_coupon_probe_enabled": False})
+        entry = keeper.check_account(tok, settings)
+        self.assertEqual(entry["result"], "ok")
+        self.assertEqual(entry["actions"], ["refresh", "verify", "trial_check"])
+        self.assertEqual(entry["promo_found"], ["camp-from-verify"])
+        self.assertEqual(service.trial_checks, [])
+
+    def test_patrol_verified_account_with_coupon_probe_on_passes_enabled_slugs(self):
+        tok = token("verified-on")
+        service = PatrolService([
+            {"access_token": tok, "refresh_token": "rt-v2", "email": "v2@x.com", "status": "正常"}
+        ])
+        service.trial_result = {
+            "eligible": True,
+            "promo_campaigns": [{"id": "team-1-month-free", "key": "team"}],
+        }
+        keeper = self.keeper(service)
+        settings = keeper.update_settings({
+            "promo_coupon_probe_enabled": True,
+            "promo_coupon_slugs": [
+                {"slug": "plus-1-month-free", "label": "Plus", "enabled": True},
+                {"slug": "go-1-month-free", "label": "Go", "enabled": False},
+            ],
+        })
+        entry = keeper.check_account(tok, settings)
+        self.assertEqual(entry["result"], "ok")
+        self.assertEqual(entry["actions"], ["refresh", "verify", "trial_check"])
+        self.assertEqual(entry["promo_found"], ["team-1-month-free"])
+        self.assertEqual(len(service.trial_checks), 1)
+        _, called_slugs = service.trial_checks[0]
+        self.assertEqual(called_slugs, [{"slug": "plus-1-month-free", "label": "Plus", "enabled": True}])
+
+    def test_patrol_trial_check_exception_is_non_fatal(self):
+        tok = token("trial-err")
+        service = PatrolService([{"access_token": tok, "email": "err@x.com", "status": "正常"}])
+        service.trial_error = RuntimeError("upstream_timeout")
+        keeper = self.keeper(service)
+        entry = keeper.check_account(tok, keeper.get_settings())
+        self.assertEqual(entry["result"], "ok")
+        self.assertIn("trial_check", entry["actions"])
+        self.assertEqual(entry["trial_check_error"], "upstream_timeout")
+
+    def test_patrol_check_trials_false_skips_trial_check(self):
+        tok = token("skip-trial")
+        service = PatrolService([{"access_token": tok, "email": "skip@x.com", "status": "正常"}])
+        keeper = self.keeper(service)
+        settings = keeper.update_settings({"patrol_check_trials": False})
+        entry = keeper.check_account(tok, settings)
+        self.assertEqual(entry["result"], "ok")
+        self.assertNotIn("trial_check", entry["actions"])
+        self.assertEqual(service.trial_checks, [])
 
 
 if __name__ == "__main__":

@@ -23,9 +23,23 @@ PATROL_DIR = DATA_DIR / "patrol"
 TIME_SETTINGS = {"patrol_time", "auto_register_time"}
 TEXT_SETTINGS = {"auto_register_domain", "auto_register_prefix"}
 REGISTER_FUSE_ERRORS = {"rate_limit_exceeded", "unsupported_country_region_territory", "signup_csrf_failed_403"}
+PROMO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+DEFAULT_PROMO_COUPON_SLUGS: list[dict[str, Any]] = [
+    {"slug": "plus-1-month-free", "label": "Plus 1个月免费", "enabled": True},
+    {"slug": "team-1-month-free", "label": "Team 1个月免费", "enabled": True},
+    {"slug": "plus-1-month-50-pct-off", "label": "Plus 1个月半价", "enabled": True},
+    {"slug": "plus-2-months-50-pct-off", "label": "Plus 2个月半价", "enabled": True},
+    {"slug": "plus-3-months-50-pct-off", "label": "Plus 3个月半价", "enabled": True},
+    {"slug": "team_seats_promo", "label": "Team 席位优惠", "enabled": False},
+    {"slug": "go-1-month-free", "label": "Go 1个月免费", "enabled": False},
+    {"slug": "plus-1-month-free-for-go", "label": "Go 升 Plus 1个月免费", "enabled": False},
+]
 DEFAULT_SETTINGS = {
     "patrol_enabled": True,
     "patrol_time": "04:30",
+    "patrol_check_trials": True,
+    "promo_coupon_probe_enabled": True,
+    "promo_coupon_slugs": [dict(item) for item in DEFAULT_PROMO_COUPON_SLUGS],
     "auto_relogin_enabled": True,
     "relogin_without_password": True,
     "relogin_cooldown_hours": 6,
@@ -43,6 +57,32 @@ DEFAULT_SETTINGS = {
     "auto_register_interval_minutes": 60,
     "auto_register_max_normal_accounts": 50,
 }
+
+
+def _normalize_promo_coupon_slugs(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, dict):
+            slug = str(item.get("slug") or "").strip()
+            label = str(item.get("label") or "").strip() or slug
+            enabled = bool(item.get("enabled", True))
+        elif isinstance(item, str):
+            slug = item.strip()
+            label = slug
+            enabled = True
+        else:
+            continue
+        if not slug or not PROMO_SLUG_RE.match(slug):
+            continue
+        key = slug.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append({"slug": slug, "label": label, "enabled": enabled})
+    return result
 
 
 def _now() -> datetime:
@@ -89,8 +129,23 @@ class AccountKeeper:
         except Exception:
             data = {}
         merged = dict(DEFAULT_SETTINGS)
-        merged.update({k: v for k, v in (data or {}).items() if k in DEFAULT_SETTINGS})
+        merged["promo_coupon_slugs"] = [dict(item) for item in DEFAULT_PROMO_COUPON_SLUGS]
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if k not in DEFAULT_SETTINGS:
+                    continue
+                if k == "promo_coupon_slugs":
+                    if isinstance(v, (list, tuple)):
+                        merged[k] = _normalize_promo_coupon_slugs(v)
+                else:
+                    merged[k] = v
         return merged
+
+    def get_enabled_promo_coupon_slugs(self) -> list[dict[str, Any]]:
+        settings = self.get_settings()
+        if not settings.get("promo_coupon_probe_enabled", True):
+            return []
+        return [dict(item) for item in settings.get("promo_coupon_slugs", []) if item.get("enabled")]
 
     def update_settings(self, incoming: dict[str, Any]) -> dict[str, Any]:
         current = self.get_settings()
@@ -108,6 +163,12 @@ class AccountKeeper:
                 current[key] = f"{hour:02d}:{minute:02d}"
             elif key in TEXT_SETTINGS:
                 current[key] = str(value or "").strip()
+            elif key == "promo_coupon_slugs":
+                current[key] = (
+                    [dict(item) for item in DEFAULT_PROMO_COUPON_SLUGS]
+                    if value is None
+                    else _normalize_promo_coupon_slugs(value)
+                )
             else:
                 current[key] = str(value or "")
         if current["relogin_delay_max_seconds"] < current["relogin_delay_min_seconds"]:
@@ -212,7 +273,60 @@ class AccountKeeper:
             entry["result"] = "relogin_failed" if error else "relogged_in"
             entry["error"] = error[:300]
         entry["status_after"] = (self.accounts.get_account(token) or {}).get("status")
+        if (
+            settings.get("patrol_check_trials", True)
+            and entry["result"] != "skipped"
+            and entry.get("status_after") in {"正常", "限流"}
+        ):
+            self._run_patrol_trial_check(token, settings, entry)
         return entry
+
+    def _run_patrol_trial_check(self, token: str, settings: dict[str, Any], entry: dict[str, Any]) -> None:
+        resolve = getattr(self.accounts, "resolve_access_token", None)
+        current_token = resolve(token) if callable(resolve) else token
+        if settings.get("promo_coupon_probe_enabled", True):
+            enabled_slugs = [
+                dict(s)
+                for s in (settings.get("promo_coupon_slugs") or [])
+                if isinstance(s, dict) and s.get("enabled")
+            ]
+        else:
+            enabled_slugs = []
+
+        if (
+            "verify" in entry["actions"]
+            and entry.get("result") == "ok"
+            and not entry.get("refresh_error")
+            and not enabled_slugs
+        ):
+            acct = self.accounts.get_account(current_token) or {}
+            campaigns = acct.get("promo_campaigns") or []
+            promo_found = [
+                c.get("id") or c.get("key")
+                for c in campaigns
+                if isinstance(c, dict) and (c.get("id") or c.get("key"))
+            ]
+            if promo_found:
+                entry["promo_found"] = promo_found
+            entry["actions"].append("trial_check")
+            return
+
+        check_fn = getattr(self.accounts, "check_plus_trial_eligibility", None)
+        if not callable(check_fn):
+            return
+        entry["actions"].append("trial_check")
+        try:
+            res = check_fn(current_token, coupon_slugs=enabled_slugs)
+            campaigns = (res or {}).get("promo_campaigns") or []
+            promo_found = [
+                c.get("id") or c.get("key")
+                for c in campaigns
+                if isinstance(c, dict) and (c.get("id") or c.get("key"))
+            ]
+            if promo_found:
+                entry["promo_found"] = promo_found
+        except Exception as exc:
+            entry["trial_check_error"] = str(exc)[:300]
 
     # ── patrol run ───────────────────────────────────────────
     def _runs_index(self) -> Path:

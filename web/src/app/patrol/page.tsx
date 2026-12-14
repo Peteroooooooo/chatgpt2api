@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LoaderCircle, Play, RefreshCw, Save, ShieldCheck, Undo2 } from "lucide-react";
+import { Gift, LoaderCircle, Play, Plus, RefreshCw, Save, ShieldCheck, Trash2, Undo2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -24,6 +24,7 @@ import {
   type PatrolResult,
   type PatrolRun,
   type PatrolRunDetail,
+  type PromoCouponSlug,
 } from "@/lib/api";
 import { useAuthGuard } from "@/lib/use-auth-guard";
 
@@ -60,10 +61,16 @@ const ACTION_LABELS: Record<string, string> = {
   verify: "验证",
   relogin: "密码登录",
   relogin_email_code: "验证码登录",
+  trial_check: "试用检测",
 };
 
-type GroupKey = "schedule" | "relogin" | "pace";
-type ToggleKey = "patrol_enabled" | "auto_relogin_enabled" | "relogin_without_password";
+type GroupKey = "schedule" | "promo" | "relogin" | "pace";
+type ToggleKey =
+  | "patrol_enabled"
+  | "patrol_check_trials"
+  | "promo_coupon_probe_enabled"
+  | "auto_relogin_enabled"
+  | "relogin_without_password";
 type NumberKey =
   | "relogin_cooldown_hours"
   | "push_auth_wait_seconds"
@@ -75,12 +82,25 @@ type NumberKey =
 
 const GROUPS: { key: GroupKey; title: string; desc: string }[] = [
   { key: "schedule", title: "定时巡检", desc: "每天把所有账号检查一遍：先续期，续不上就重新登录。" },
+  { key: "promo", title: "试用资格与活动码", desc: "巡检与手动检测时同步礼物盒试用优惠，并按需探测隐藏活动码。" },
   { key: "relogin", title: "自动重新登录", desc: "账号掉线后怎么自动登回来。" },
   { key: "pace", title: "登录节奏", desc: "连续登录多个账号时，每次之间随机等一会儿，降低被风控的概率。" },
 ];
 
 const TOGGLE_FIELDS: { key: ToggleKey; group: GroupKey; label: string; help: string }[] = [
   { key: "patrol_enabled", group: "schedule", label: "每天定时巡检", help: "关闭后仍可手动「立即巡检」。" },
+  {
+    key: "patrol_check_trials",
+    group: "promo",
+    label: "每日巡检自动检测试用",
+    help: "巡检时自动同步礼物盒试用资格，无需手动点击",
+  },
+  {
+    key: "promo_coupon_probe_enabled",
+    group: "promo",
+    label: "探测隐藏活动码",
+    help: "巡检及手动检测时额外探测下方已启用的优惠码（每启用 1 个码每号多 1 次请求）",
+  },
   {
     key: "auto_relogin_enabled",
     group: "relogin",
@@ -205,19 +225,73 @@ function pickDraft(saved: KeeperSettings): Record<string, string> {
   };
 }
 
+function pickSlugs(saved: KeeperSettings): PromoCouponSlug[] {
+  return (saved.promo_coupon_slugs ?? []).map((item) => ({
+    slug: item.slug,
+    label: item.label ?? "",
+    enabled: Boolean(item.enabled),
+  }));
+}
+
 function SettingsCard({ saved, onSaved }: { saved: KeeperSettingsResponse; onSaved: (data: KeeperSettingsResponse) => void }) {
   const [toggles, setToggles] = useState(() => pickToggles(saved));
   const [draft, setDraft] = useState(() => pickDraft(saved));
+  const [slugs, setSlugs] = useState<PromoCouponSlug[]>(() => pickSlugs(saved));
+  const [newSlug, setNewSlug] = useState("");
+  const [newLabel, setNewLabel] = useState("");
   const [isSaving, setIsSaving] = useState(false);
+
+  const savedSlugs = pickSlugs(saved);
+  const slugsDirty =
+    slugs.length !== savedSlugs.length ||
+    slugs.some(
+      (item, index) =>
+        item.slug !== savedSlugs[index]?.slug ||
+        item.label !== savedSlugs[index]?.label ||
+        item.enabled !== savedSlugs[index]?.enabled,
+    );
 
   const dirty =
     TOGGLE_FIELDS.some((field) => toggles[field.key] !== Boolean(saved[field.key])) ||
     draft.patrol_time !== saved.patrol_time ||
-    NUMBER_FIELDS.some((field) => draft[field.key]?.trim() !== String(saved[field.key]));
+    NUMBER_FIELDS.some((field) => draft[field.key]?.trim() !== String(saved[field.key])) ||
+    slugsDirty;
+
+  const enabledSlugCount = slugs.filter((item) => item.enabled).length;
 
   const reset = () => {
     setToggles(pickToggles(saved));
     setDraft(pickDraft(saved));
+    setSlugs(pickSlugs(saved));
+    setNewSlug("");
+    setNewLabel("");
+  };
+
+  const handleAddSlug = () => {
+    const trimmedSlug = newSlug.trim();
+    if (!trimmedSlug) {
+      toast.warning("请输入活动码 slug");
+      return;
+    }
+    if (!/^[A-Za-z0-9._-]+$/.test(trimmedSlug)) {
+      toast.warning("活动码仅支持字母、数字、点、横线和下划线");
+      return;
+    }
+    if (slugs.some((item) => item.slug.toLowerCase() === trimmedSlug.toLowerCase())) {
+      toast.warning(`活动码「${trimmedSlug}」已存在`);
+      return;
+    }
+    setSlugs((prev) => [...prev, { slug: trimmedSlug, label: newLabel.trim(), enabled: true }]);
+    setNewSlug("");
+    setNewLabel("");
+  };
+
+  const handleToggleSlug = (slug: string, enabled: boolean) => {
+    setSlugs((prev) => prev.map((item) => (item.slug === slug ? { ...item, enabled } : item)));
+  };
+
+  const handleRemoveSlug = (slug: string) => {
+    setSlugs((prev) => prev.filter((item) => item.slug !== slug));
   };
 
   const handleSave = async () => {
@@ -225,7 +299,11 @@ function SettingsCard({ saved, onSaved }: { saved: KeeperSettingsResponse; onSav
       toast.error("请填写巡检时间，格式 HH:MM");
       return;
     }
-    const payload: Record<string, unknown> = { ...toggles, patrol_time: draft.patrol_time };
+    const payload: Record<string, unknown> = {
+      ...toggles,
+      patrol_time: draft.patrol_time,
+      promo_coupon_slugs: slugs,
+    };
     for (const field of NUMBER_FIELDS) {
       const value = Number(draft[field.key]);
       if (draft[field.key]?.trim() === "" || !Number.isFinite(value) || value < 0) {
@@ -252,61 +330,136 @@ function SettingsCard({ saved, onSaved }: { saved: KeeperSettingsResponse; onSav
   return (
     <Card className="rounded-2xl border-white/80 bg-white/90 shadow-sm">
       <CardContent className="divide-y divide-stone-100 p-0">
-        {GROUPS.map((group) => (
-          <div key={group.key} className="grid gap-4 px-6 py-5 md:grid-cols-[220px_1fr] md:gap-8">
-            <div>
-              <h3 className="text-sm font-semibold text-stone-800">{group.title}</h3>
-              <p className="mt-1 text-xs leading-5 text-stone-500">{group.desc}</p>
-            </div>
-            <div className="max-w-3xl space-y-4">
-              {TOGGLE_FIELDS.filter((field) => field.group === group.key).map((field) => (
-                <label key={field.key} className="flex cursor-pointer items-start justify-between gap-6">
-                  <div>
-                    <div className="text-sm font-medium text-stone-700">{field.label}</div>
-                    <div className="text-xs leading-5 text-stone-500">{field.help}</div>
-                  </div>
-                  <Toggle
-                    checked={Boolean(toggles[field.key])}
-                    onChange={(value) => setToggles((prev) => ({ ...prev, [field.key]: value }))}
-                  />
-                </label>
-              ))}
-              <div className="grid gap-4 sm:grid-cols-2">
-                {group.key === "schedule" ? (
-                  <div className="space-y-1.5">
-                    <label className="text-sm font-medium text-stone-700">巡检时间</label>
-                    <Input
-                      type="time"
-                      value={draft.patrol_time || ""}
-                      disabled={!toggles.patrol_enabled}
-                      onChange={(event) => setDraft((prev) => ({ ...prev, patrol_time: event.target.value }))}
-                      className="h-10 rounded-xl border-stone-200 bg-white"
+        {GROUPS.map((group) => {
+          const groupNumbers = NUMBER_FIELDS.filter((field) => field.group === group.key);
+          return (
+            <div key={group.key} className="grid gap-4 px-6 py-5 md:grid-cols-[220px_1fr] md:gap-8">
+              <div>
+                <h3 className="text-sm font-semibold text-stone-800">{group.title}</h3>
+                <p className="mt-1 text-xs leading-5 text-stone-500">{group.desc}</p>
+              </div>
+              <div className="max-w-3xl space-y-4">
+                {TOGGLE_FIELDS.filter((field) => field.group === group.key).map((field) => (
+                  <label key={field.key} className="flex cursor-pointer items-start justify-between gap-6">
+                    <div>
+                      <div className="text-sm font-medium text-stone-700">{field.label}</div>
+                      <div className="text-xs leading-5 text-stone-500">{field.help}</div>
+                    </div>
+                    <Toggle
+                      checked={Boolean(toggles[field.key])}
+                      onChange={(value) => setToggles((prev) => ({ ...prev, [field.key]: value }))}
                     />
-                    <div className="text-xs text-stone-400">北京时间。</div>
+                  </label>
+                ))}
+                {group.key === "promo" ? (
+                  <div className="space-y-3 rounded-xl border border-stone-200 bg-stone-50/60 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-medium text-stone-700">隐藏活动码列表</span>
+                      <Badge variant="secondary" className="rounded-md tabular-nums">
+                        已启用 {enabledSlugCount} / {slugs.length}
+                      </Badge>
+                    </div>
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <Input
+                        value={newSlug}
+                        onChange={(event) => setNewSlug(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            handleAddSlug();
+                          }
+                        }}
+                        placeholder="活动码 slug，如 plus-1-month-free"
+                        className="h-9 rounded-lg border-stone-200 bg-white font-mono text-xs sm:flex-1"
+                      />
+                      <Input
+                        value={newLabel}
+                        onChange={(event) => setNewLabel(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            handleAddSlug();
+                          }
+                        }}
+                        placeholder="备注（可选）"
+                        className="h-9 rounded-lg border-stone-200 bg-white text-xs sm:w-44"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="h-9 shrink-0 rounded-lg border-stone-200 bg-white px-3 text-stone-700"
+                        onClick={handleAddSlug}
+                      >
+                        <Plus className="size-4" />
+                        添加
+                      </Button>
+                    </div>
+                    {slugs.length > 0 ? (
+                      <div className="divide-y divide-stone-100 overflow-hidden rounded-lg border border-stone-200 bg-white">
+                        {slugs.map((item) => (
+                          <div key={item.slug} className="flex items-center gap-3 px-3 py-2">
+                            <Toggle checked={item.enabled} onChange={(value) => handleToggleSlug(item.slug, value)} />
+                            <code className="min-w-0 truncate font-mono text-xs text-stone-800">{item.slug}</code>
+                            {item.label ? <span className="min-w-0 flex-1 truncate text-xs text-stone-500">{item.label}</span> : <span className="flex-1" />}
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              title="删除活动码"
+                              className="size-7 shrink-0 rounded-lg text-stone-400 hover:bg-rose-50 hover:text-rose-600"
+                              onClick={() => handleRemoveSlug(item.slug)}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border border-dashed border-stone-200 bg-white py-5 text-center text-xs text-stone-400">
+                        还没有配置活动码，在上方添加后保存即可生效。
+                      </div>
+                    )}
                   </div>
                 ) : null}
-                {NUMBER_FIELDS.filter((field) => field.group === group.key).map((field) => (
-                  <div key={field.key} className="space-y-1.5">
-                    <label className="text-sm font-medium text-stone-700">{field.label}</label>
-                    <div className="relative">
-                      <Input
-                        type="number"
-                        min={0}
-                        value={draft[field.key] ?? ""}
-                        onChange={(event) => setDraft((prev) => ({ ...prev, [field.key]: event.target.value }))}
-                        className="h-10 rounded-xl border-stone-200 bg-white pr-12"
-                      />
-                      <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-xs text-stone-400">
-                        {field.unit}
-                      </span>
-                    </div>
-                    <div className="text-xs leading-5 text-stone-400">{field.help}</div>
+                {group.key === "schedule" || groupNumbers.length > 0 ? (
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    {group.key === "schedule" ? (
+                      <div className="space-y-1.5">
+                        <label className="text-sm font-medium text-stone-700">巡检时间</label>
+                        <Input
+                          type="time"
+                          value={draft.patrol_time || ""}
+                          disabled={!toggles.patrol_enabled}
+                          onChange={(event) => setDraft((prev) => ({ ...prev, patrol_time: event.target.value }))}
+                          className="h-10 rounded-xl border-stone-200 bg-white"
+                        />
+                        <div className="text-xs text-stone-400">北京时间。</div>
+                      </div>
+                    ) : null}
+                    {groupNumbers.map((field) => (
+                      <div key={field.key} className="space-y-1.5">
+                        <label className="text-sm font-medium text-stone-700">{field.label}</label>
+                        <div className="relative">
+                          <Input
+                            type="number"
+                            min={0}
+                            value={draft[field.key] ?? ""}
+                            onChange={(event) => setDraft((prev) => ({ ...prev, [field.key]: event.target.value }))}
+                            className="h-10 rounded-xl border-stone-200 bg-white pr-12"
+                          />
+                          <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-xs text-stone-400">
+                            {field.unit}
+                          </span>
+                        </div>
+                        <div className="text-xs leading-5 text-stone-400">{field.help}</div>
+                      </div>
+                    ))}
                   </div>
-                ))}
+                ) : null}
               </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
         <div className="flex items-center gap-2 px-6 py-4">
           <span className={`mr-auto text-xs ${dirty ? "text-amber-600" : "text-stone-400"}`}>
             {dirty ? "有未保存的修改" : "保存后立即生效，不用重启"}
@@ -378,6 +531,9 @@ function RunDetailDialog({
     if (entry.refresh_error && entry.refresh_error !== entry.error) {
       parts.push(`刷新失败：${entry.refresh_error}`);
     }
+    if (entry.trial_check_error && entry.trial_check_error !== entry.error) {
+      parts.push(`试用检测失败：${entry.trial_check_error}`);
+    }
     return parts.join("；");
   };
 
@@ -432,11 +588,17 @@ function RunDetailDialog({
                       {entry.status_after && entry.status_after !== entry.status_before ? ` → ${entry.status_after}` : ""}
                     </TableCell>
                     <TableCell>
-                      {entry.actions?.length ? (
+                      {entry.actions?.length || entry.promo_found?.length ? (
                         <div className="flex flex-wrap gap-1">
-                          {entry.actions.map((action) => (
+                          {(entry.actions ?? []).map((action) => (
                             <Badge key={action} variant="outline" className="rounded-md border-stone-200 text-stone-600">
                               {ACTION_LABELS[action] || action}
+                            </Badge>
+                          ))}
+                          {(entry.promo_found ?? []).map((promo) => (
+                            <Badge key={`promo-${promo}`} variant="warning" className="rounded-md whitespace-nowrap">
+                              <Gift className="mr-1 size-3" />
+                              {promo}
                             </Badge>
                           ))}
                         </div>

@@ -24,6 +24,7 @@ from api.support import (
     sanitize_sub2api_server,
     sanitize_sub2api_servers,
 )
+from services.account_keeper import account_keeper
 from services.account_service import account_service
 from services.cpa_service import cpa_config, cpa_import_service, list_remote_files
 from services.oauth_login_service import OAuthLoginError, oauth_login_service
@@ -391,12 +392,18 @@ def create_router() -> APIRouter:
         if not access_tokens:
             raise HTTPException(status_code=400, detail={"error": "access_tokens is required"})
 
+        enabled_slugs = account_keeper.get_enabled_promo_coupon_slugs()
+
         def run_checks() -> list[dict[str, Any]]:
             results: list[dict[str, Any] | None] = [None] * len(access_tokens)
             workers = min(8, len(access_tokens))
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = {
-                    executor.submit(account_service.check_plus_trial_eligibility, token): index
+                    executor.submit(
+                        account_service.check_plus_trial_eligibility,
+                        token,
+                        coupon_slugs=enabled_slugs,
+                    ): index
                     for index, token in enumerate(access_tokens)
                 }
                 for future in as_completed(futures):

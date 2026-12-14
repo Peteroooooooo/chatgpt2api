@@ -11,11 +11,12 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any, Dict, Iterator, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from curl_cffi import requests
 from PIL import Image
@@ -311,24 +312,78 @@ class OpenAIBackendAPI:
             self._raise_on_error(response, path)
         return response.json()
 
-    def _get_default_account(self) -> Dict[str, Any]:
+    def _get_accounts_check(self) -> Dict[str, Any]:
         path = "/backend-api/accounts/check/v4-2023-04-27"
-        response = self.session.get(self.base_url + path + "?timezone_offset_min=-480", headers=self._headers(path),
-                                    timeout=20)
+        response = self.session.get(
+            self.base_url + path + "?timezone_offset_min=-480",
+            headers=self._headers(path),
+            timeout=20,
+        )
         if response.status_code != 200:
             self._raise_on_error(response, path)
         payload = response.json()
-        default_account = ((payload.get("accounts") or {}).get("default") or {}).get("account") or {}
+        return payload if isinstance(payload, dict) else {}
+
+    @staticmethod
+    def _extract_default_account(payload: Dict[str, Any]) -> Dict[str, Any]:
+        accounts = payload.get("accounts") if isinstance(payload, dict) else None
+        default_ws = accounts.get("default") if isinstance(accounts, dict) else None
+        default_account = (default_ws.get("account") if isinstance(default_ws, dict) else None) or {}
+        entitlement = (default_ws.get("entitlement") if isinstance(default_ws, dict) else None) or {}
         logger.debug({
             "event": "backend_user_info_account_payload",
             "plan_type": default_account.get("plan_type"),
             "account_user_role": default_account.get("account_user_role"),
             "account_id": default_account.get("account_id"),
             "is_deactivated": default_account.get("is_deactivated"),
-            "has_active_subscription": (payload.get("accounts") or {}).get("default", {}).get("entitlement", {}).get("has_active_subscription"),
-            "subscription_plan": (payload.get("accounts") or {}).get("default", {}).get("entitlement", {}).get("subscription_plan"),
+            "has_active_subscription": entitlement.get("has_active_subscription") if isinstance(entitlement, dict) else None,
+            "subscription_plan": entitlement.get("subscription_plan") if isinstance(entitlement, dict) else None,
         })
-        return default_account
+        return default_account if isinstance(default_account, dict) else {}
+
+    @staticmethod
+    def _extract_personal_account_id(payload: Dict[str, Any]) -> str:
+        accounts = payload.get("accounts") if isinstance(payload, dict) else None
+        if not isinstance(accounts, dict):
+            return ""
+        default_ws = accounts.get("default")
+        default_acct = default_ws.get("account") if isinstance(default_ws, dict) else None
+        if isinstance(default_acct, dict) and str(default_acct.get("structure") or "").strip().lower() == "personal":
+            aid = str(default_acct.get("account_id") or "").strip()
+            if aid:
+                return aid
+        for ws_key, ws in accounts.items():
+            if ws_key == "default" or not isinstance(ws, dict):
+                continue
+            acct = ws.get("account")
+            if isinstance(acct, dict) and str(acct.get("structure") or "").strip().lower() == "personal":
+                aid = str(acct.get("account_id") or "").strip()
+                if aid:
+                    return aid
+        if isinstance(default_acct, dict):
+            return str(default_acct.get("account_id") or "").strip()
+        return ""
+
+    @staticmethod
+    def _parse_iso_utc(value: Any) -> Optional[datetime]:
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @classmethod
+    def _is_promo_expired(cls, expires_at: Any, now: Optional[datetime] = None) -> bool:
+        parsed = cls._parse_iso_utc(expires_at)
+        if parsed is None:
+            return False
+        current = now if now is not None else datetime.now(timezone.utc)
+        return parsed < current
 
     @staticmethod
     def _classify_promo_category(key: str, plan_name: str, campaign_id: str) -> str:
@@ -339,29 +394,67 @@ class OpenAIBackendAPI:
             plan_l == "chatgptprolite"
             or key_l in {"pro_lite", "prolite", "pro_100", "pro100", "chatgptprolite"}
             or any(token in cid_l for token in ("pro-lite", "pro_lite", "prolite", "pro-100", "pro_100", "pro100"))
+            or any(token in key_l for token in ("pro-lite", "pro_lite", "prolite", "pro-100", "pro_100", "pro100"))
         ):
             return "pro_lite"
-        if plan_l in {"chatgptpro", "chatgptpromax"} or key_l in {"pro", "pro_200", "pro_500", "pro_max", "promax"}:
+        if (
+            plan_l in {"chatgptpro", "chatgptpromax"}
+            or key_l in {"pro", "pro_200", "pro_500", "pro_max", "promax", "chatgptpro", "chatgptpromax"}
+            or cid_l.startswith(("pro-", "pro_"))
+            or key_l.startswith(("pro-", "pro_"))
+        ):
             return "pro"
-        if plan_l == "chatgptplusplan" or key_l == "plus":
+        if (
+            plan_l == "chatgptplusplan"
+            or key_l in {"plus", "chatgptplusplan"}
+            or cid_l.startswith(("plus-", "plus_"))
+            or key_l.startswith(("plus-", "plus_"))
+        ):
             return "plus"
-        if plan_l == "chatgptteamplan" or key_l in {"team", "business"}:
+        if (
+            plan_l == "chatgptteamplan"
+            or key_l in {"team", "business", "chatgptteamplan"}
+            or cid_l.startswith(("team-", "team_", "business-", "business_"))
+            or key_l.startswith(("team-", "team_", "business-", "business_"))
+        ):
             return "team"
-        if plan_l == "chatgptgoplan" or key_l == "go":
+        if (
+            plan_l == "chatgptgoplan"
+            or key_l in {"go", "chatgptgoplan"}
+            or cid_l.startswith(("go-", "go_"))
+            or key_l.startswith(("go-", "go_"))
+        ):
             return "go"
         return "other"
 
     @classmethod
-    def _parse_promo_campaigns(cls, campaigns: Dict[str, Any]) -> list[Dict[str, Any]]:
+    def _parse_promo_campaigns(
+        cls,
+        campaigns: Dict[str, Any],
+        *,
+        now: Optional[datetime] = None,
+    ) -> list[Dict[str, Any]]:
         parsed: list[Dict[str, Any]] = []
+        current_utc = now if now is not None else datetime.now(timezone.utc)
         for raw_key, campaign in campaigns.items():
             key = str(raw_key or "").strip()
             if campaign is None:
                 continue
             if not isinstance(campaign, dict):
-                raise RuntimeError(f"eligible_promo_campaigns.{key} is not an object")
+                logger.warning({
+                    "event": "promo_campaign_malformed_entry",
+                    "key": key,
+                    "value_type": type(campaign).__name__,
+                })
+                continue
             if not campaign:
                 continue
+
+            expires_at_raw = campaign.get("offer_eligibility_expires_at")
+            expires_at = str(expires_at_raw).strip() if expires_at_raw else None
+            if cls._is_promo_expired(expires_at, now=current_utc):
+                continue
+
             metadata = campaign.get("metadata")
             metadata = metadata if isinstance(metadata, dict) else {}
             plan_name = str(metadata.get("plan_name") or "").strip()
@@ -377,15 +470,29 @@ class OpenAIBackendAPI:
             summary = str(metadata.get("summary") or "").strip()
             promotion_type_label = str(metadata.get("promotion_type_label") or "").strip()
 
-            discount_percentage: Optional[float] = None
+            discount_percentage: Optional[int | float] = None
+            discount_amount: Optional[int | float] = None
+            discount_currency = ""
             discount = metadata.get("discount")
-            if isinstance(discount, dict) and discount.get("percentage") is not None:
-                try:
-                    discount_percentage = float(discount.get("percentage"))
-                    if discount_percentage.is_integer():
-                        discount_percentage = int(discount_percentage)
-                except (TypeError, ValueError):
-                    discount_percentage = None
+            if isinstance(discount, dict):
+                if discount.get("percentage") is not None:
+                    try:
+                        pct = float(discount.get("percentage"))
+                        discount_percentage = int(pct) if pct.is_integer() else pct
+                    except (TypeError, ValueError):
+                        discount_percentage = None
+                raw_amount = discount.get("value") if discount.get("value") is not None else discount.get("amount")
+                if raw_amount is not None:
+                    try:
+                        amt = float(raw_amount)
+                        discount_amount = int(amt) if amt.is_integer() else amt
+                    except (TypeError, ValueError):
+                        discount_amount = None
+                discount_currency = str(discount.get("currency") or "").strip()
+
+            credit_grant = metadata.get("credit_grant")
+            if credit_grant is None:
+                credit_grant = campaign.get("credit_grant")
 
             duration_num_periods: Optional[int] = None
             duration_period = ""
@@ -398,9 +505,6 @@ class OpenAIBackendAPI:
                         duration_num_periods = None
                 duration_period = str(duration.get("period") or "").strip()
 
-            expires_at_raw = campaign.get("offer_eligibility_expires_at")
-            expires_at = str(expires_at_raw).strip() if expires_at_raw else None
-
             parsed.append({
                 "key": key,
                 "category": category,
@@ -410,69 +514,93 @@ class OpenAIBackendAPI:
                 "summary": summary,
                 "promotion_type_label": promotion_type_label,
                 "discount_percentage": discount_percentage,
+                "discount_amount": discount_amount,
+                "discount_currency": discount_currency,
+                "credit_grant": credit_grant,
                 "duration_num_periods": duration_num_periods,
                 "duration_period": duration_period,
                 "expires_at": expires_at,
+                "source": "accounts_check",
             })
         return parsed
 
-    @staticmethod
-    def _extract_promo_campaign(campaigns: Dict[str, Any], key: str, default_title: str) -> tuple[bool, str, str]:
-        campaign = campaigns.get(key)
-        if campaign is not None and not isinstance(campaign, dict):
-            raise RuntimeError(f"eligible_promo_campaigns.{key} is not an object")
-        eligible = bool(campaign)
-        if not eligible:
-            return False, "", ""
-        metadata = campaign.get("metadata")
-        metadata = metadata if isinstance(metadata, dict) else {}
-        title = str(metadata.get("title") or default_title)
-        campaign_id = str(campaign.get("id") or metadata.get("promo_campaign_id") or "")
-        return True, title, campaign_id
-
-    def get_trial_eligibilities(self) -> Dict[str, Any]:
-        """Return definitive promo eligibility results for this account across all plans.
-
-        A missing or malformed eligibility node is treated as an upstream error,
-        not as an ineligible account. This distinction prevents transient API or
-        schema failures from clearing a previously confirmed eligibility flag.
-        """
-        if not self.access_token:
-            raise RuntimeError("access_token is required")
-
-        path = "/backend-api/accounts/check/v4-2023-04-27"
-        response = self.session.get(
-            self.base_url + path + "?timezone_offset_min=-480",
-            headers=self._headers(path),
-            timeout=20,
-        )
-        if response.status_code != 200:
-            self._raise_on_error(response, path)
-
-        payload = response.json()
+    @classmethod
+    def _collect_accounts_check_campaigns(
+        cls,
+        payload: Dict[str, Any],
+        *,
+        strict: bool = True,
+    ) -> Optional[list[Dict[str, Any]]]:
         accounts = payload.get("accounts") if isinstance(payload, dict) else None
-        default_account = accounts.get("default") if isinstance(accounts, dict) else None
-        if not isinstance(default_account, dict):
-            raise RuntimeError("plus trial eligibility response is missing accounts.default")
-        if "eligible_promo_campaigns" not in default_account:
-            raise RuntimeError("plus trial eligibility response is missing eligible_promo_campaigns")
+        default_ws = accounts.get("default") if isinstance(accounts, dict) else None
+        if not isinstance(default_ws, dict):
+            if strict:
+                raise RuntimeError("plus trial eligibility response is missing accounts.default")
+            return None
+        if "eligible_promo_campaigns" not in default_ws:
+            if strict:
+                raise RuntimeError("plus trial eligibility response is missing eligible_promo_campaigns")
+            return None
+        default_campaigns = default_ws.get("eligible_promo_campaigns")
+        if not isinstance(default_campaigns, dict):
+            if strict:
+                raise RuntimeError("eligible_promo_campaigns is not an object")
+            return None
 
-        campaigns = default_account.get("eligible_promo_campaigns")
-        if not isinstance(campaigns, dict):
-            raise RuntimeError("eligible_promo_campaigns is not an object")
+        now_utc = datetime.now(timezone.utc)
+        merged: list[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        seen_keys: set[str] = set()
 
-        promo_campaigns = self._parse_promo_campaigns(campaigns)
+        def _append_unique(items: list[Dict[str, Any]]) -> None:
+            for item in items:
+                cid = str(item.get("id") or "").strip().lower()
+                ckey = str(item.get("key") or "").strip().lower()
+                if cid:
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                elif ckey:
+                    if ckey in seen_keys:
+                        continue
+                    seen_keys.add(ckey)
+                merged.append(item)
 
-        plus_eligible, plus_title, _ = self._extract_promo_campaign(campaigns, "plus", "1-month free trial")
-        team_eligible, team_title, team_campaign_id = self._extract_promo_campaign(
-            campaigns,
-            "team",
-            "Try Business free for 1 month",
-        )
-        pro_lite_item = next((c for c in promo_campaigns if c["category"] == "pro_lite"), None)
+        _append_unique(cls._parse_promo_campaigns(default_campaigns, now=now_utc))
+        for ws_key, ws in accounts.items():
+            if ws_key == "default" or not isinstance(ws, dict):
+                continue
+            ws_campaigns = ws.get("eligible_promo_campaigns")
+            if isinstance(ws_campaigns, dict):
+                _append_unique(cls._parse_promo_campaigns(ws_campaigns, now=now_utc))
+        return merged
+
+    @staticmethod
+    def _campaign_display_title(item: Dict[str, Any], default_title: str) -> str:
+        return str(
+            item.get("title")
+            or item.get("promotion_type_label")
+            or item.get("summary")
+            or item.get("id")
+            or item.get("key")
+            or default_title
+        ).strip()
+
+    @classmethod
+    def _summarize_promo_campaigns(cls, promo_campaigns: list[Dict[str, Any]]) -> Dict[str, Any]:
+        plus_item = next((c for c in promo_campaigns if c.get("category") == "plus"), None)
+        plus_eligible = plus_item is not None
+        plus_title = cls._campaign_display_title(plus_item, "1-month free trial") if plus_item else ""
+
+        team_item = next((c for c in promo_campaigns if c.get("category") == "team"), None)
+        team_eligible = team_item is not None
+        team_title = cls._campaign_display_title(team_item, "Try Business free for 1 month") if team_item else ""
+        team_campaign_id = str(team_item.get("id") or "") if team_item else ""
+
+        pro_lite_item = next((c for c in promo_campaigns if c.get("category") == "pro_lite"), None)
         pro_lite_eligible = pro_lite_item is not None
-        pro_lite_title = str(pro_lite_item["title"] or "Pro 100 promo") if pro_lite_item else ""
-        pro_lite_campaign_id = str(pro_lite_item["id"] or "") if pro_lite_item else ""
+        pro_lite_title = cls._campaign_display_title(pro_lite_item, "Pro 100 promo") if pro_lite_item else ""
+        pro_lite_campaign_id = str(pro_lite_item.get("id") or "") if pro_lite_item else ""
 
         return {
             "eligible": plus_eligible,
@@ -485,6 +613,128 @@ class OpenAIBackendAPI:
             "pro_lite_campaign_id": pro_lite_campaign_id,
             "promo_campaigns": promo_campaigns,
         }
+
+    def check_promo_coupon(
+        self,
+        coupon: str,
+        *,
+        account_id: str = "",
+        label: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        slug = str(coupon or "").strip()
+        if not slug:
+            return None
+        path = "/backend-api/promo_campaign/check_coupon"
+        headers = dict(self._headers(path))
+        acct_id = str(account_id or "").strip()
+        if acct_id:
+            headers["ChatGPT-Account-Id"] = acct_id
+        url = f"{self.base_url}{path}?coupon={quote(slug, safe='')}&is_coupon_from_query_param=true"
+        try:
+            response = self.session.get(url, headers=headers, timeout=15)
+        except Exception as exc:
+            logger.debug({"event": "check_promo_coupon_request_failed", "coupon": slug, "error": str(exc)})
+            return None
+
+        if response.status_code == 401:
+            self._raise_on_error(response, path)
+        if response.status_code != 200:
+            return None
+
+        try:
+            payload = response.json()
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+
+        if str(payload.get("state") or "").strip().lower() != "eligible":
+            return None
+
+        redemption = payload.get("redemption")
+        redemption = redemption if isinstance(redemption, dict) else {}
+        if (
+            redemption.get("redeemed")
+            or redemption.get("redeemed_by_user")
+            or redemption.get("redeemed_by_workspace")
+        ):
+            return None
+
+        expires_at_raw = redemption.get("expires_at") or payload.get("expires_at")
+        expires_at = str(expires_at_raw).strip() if expires_at_raw else None
+        if self._is_promo_expired(expires_at):
+            return None
+
+        plan_name = str(payload.get("plan_name") or "").strip()
+        category = self._classify_promo_category(slug, plan_name, slug)
+        title = str(label or payload.get("title") or slug).strip()
+        summary = str(payload.get("summary") or "").strip()
+        return {
+            "key": slug,
+            "category": category,
+            "id": slug,
+            "plan_name": plan_name,
+            "title": title,
+            "summary": summary,
+            "promotion_type_label": "",
+            "discount_percentage": None,
+            "discount_amount": None,
+            "discount_currency": "",
+            "credit_grant": None,
+            "duration_num_periods": None,
+            "duration_period": "",
+            "expires_at": expires_at,
+            "source": "check_coupon",
+        }
+
+    def get_trial_eligibilities(
+        self,
+        *,
+        coupon_slugs: list[dict[str, Any]] | list[str] | None = None,
+    ) -> Dict[str, Any]:
+        """Return definitive promo eligibility results for this account across all plans.
+
+        A missing or malformed eligibility node is treated as an upstream error,
+        not as an ineligible account. This distinction prevents transient API or
+        schema failures from clearing a previously confirmed eligibility flag.
+        """
+        if not self.access_token:
+            raise RuntimeError("access_token is required")
+
+        payload = self._get_accounts_check()
+        promo_campaigns = self._collect_accounts_check_campaigns(payload, strict=True)
+        assert promo_campaigns is not None
+
+        if coupon_slugs:
+            personal_account_id = self._extract_personal_account_id(payload)
+            existing_identifiers: set[str] = set()
+            for item in promo_campaigns:
+                cid = str(item.get("id") or "").strip().lower()
+                ckey = str(item.get("key") or "").strip().lower()
+                if cid:
+                    existing_identifiers.add(cid)
+                if ckey:
+                    existing_identifiers.add(ckey)
+
+            for entry in coupon_slugs:
+                if isinstance(entry, str):
+                    slug = entry.strip()
+                    label = ""
+                    enabled = True
+                elif isinstance(entry, dict):
+                    slug = str(entry.get("slug") or "").strip()
+                    label = str(entry.get("label") or "").strip()
+                    enabled = bool(entry.get("enabled", True))
+                else:
+                    continue
+                if not slug or not enabled or slug.lower() in existing_identifiers:
+                    continue
+                hit = self.check_promo_coupon(slug, account_id=personal_account_id, label=label)
+                if hit is not None:
+                    promo_campaigns.append(hit)
+                    existing_identifiers.add(slug.lower())
+
+        return self._summarize_promo_campaigns(promo_campaigns)
 
     def get_plus_trial_eligibility(self) -> Dict[str, Any]:
         result = self.get_trial_eligibilities()
@@ -575,8 +825,8 @@ class OpenAIBackendAPI:
         try:
             me_future = executor.submit(self._get_me)
             init_future = executor.submit(self._get_conversation_init)
-            account_future = executor.submit(self._get_default_account)
-            me_payload, init_payload, default_account = me_future.result(), init_future.result(), account_future.result()
+            account_future = executor.submit(self._get_accounts_check)
+            me_payload, init_payload, accounts_payload = me_future.result(), init_future.result(), account_future.result()
         except (KeyboardInterrupt, SystemExit):
             executor.shutdown(wait=False, cancel_futures=True)
             raise
@@ -586,12 +836,13 @@ class OpenAIBackendAPI:
         else:
             executor.shutdown(wait=True, cancel_futures=True)
 
+        default_account = self._extract_default_account(accounts_payload)
         plan_type = str(default_account.get("plan_type") or "free")
 
         limits_progress = init_payload.get("limits_progress")
         limits_progress = limits_progress if isinstance(limits_progress, list) else []
         quota, restore_at = self._extract_quota_and_restore_at(limits_progress)
-        result = {
+        result: Dict[str, Any] = {
             "email": me_payload.get("email"),
             "user_id": me_payload.get("id"),
             "type": plan_type,
@@ -601,6 +852,12 @@ class OpenAIBackendAPI:
             "restore_at": restore_at,
             "status": "限流" if quota == 0 else "正常",
         }
+        try:
+            piggyback_campaigns = self._collect_accounts_check_campaigns(accounts_payload, strict=False)
+            if piggyback_campaigns is not None:
+                result["promo_eligibility"] = self._summarize_promo_campaigns(piggyback_campaigns)
+        except Exception as exc:
+            logger.debug({"event": "backend_user_info_promo_piggyback_failed", "error": str(exc)})
         logger.debug({
             "event": "backend_user_info_result",
             "email": result.get("email"),
